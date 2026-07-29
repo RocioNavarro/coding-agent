@@ -62,6 +62,8 @@ def printscript_state(
         "runner/src/main/kotlin/org/printscript/runner/Runner.kt",
         "cli/src/main/kotlin/org/printscript/cli/commands/ExecuteCmd.kt",
         "cli/src/main/kotlin/org/printscript/cli/commands/AnalyzeCmd.kt",
+        "cli/src/main/kotlin/org/printscript/cli/commands/FormatCmd.kt",
+        "cli/src/main/kotlin/org/printscript/cli/commands/ValidateCmd.kt",
         "settings.gradle.kts", "build.gradle.kts", "docs/printscript-language-spec.md",
     )
     state.add_subagent_result(SubagentResult(
@@ -169,6 +171,50 @@ def test_entry_points_merge_findings_and_confirmed_paths_in_stable_order() -> No
     assert positions == sorted(positions)
     assert all(section.count(f"`{path}`") == 1 for path in expected)
     assert "No confirmado" not in section
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    (
+        ("cli/src/main/kotlin/org/printscript/cli/Main.kt", True),
+        ("cli/src/main/kotlin/org/printscript/cli/commands/ExecuteCmd.kt", True),
+        ("entry points: cli/Main.kt, lexer/Main.kt", False),
+        ("archivo: cli/Main.kt, cli/commands/AnalyzeCmd.kt", False),
+        ("archivos: cli/Main.kt", False),
+        ("source: cli/Main.kt", False),
+        ("evidencia: cli/Main.kt", False),
+        ("cli/Main.kt, lexer/Main.kt", False),
+        ("Main.kt y ExecuteCmd.kt", False),
+        ("ruta=cli/Main.kt", False),
+    ),
+)
+def test_canonical_source_path_validation(value: str, expected: bool) -> None:
+    assert DeterministicAnalysisSummary._is_canonical_source_path(value) is expected
+
+
+def test_entry_points_reject_descriptions_but_keep_confirmed_commands() -> None:
+    state = printscript_state(complete_entry_finding=False)
+    state.add_source(SourceReference(
+        "project_memory", "entry points: cli/Main.kt, lexer/Main.kt"
+    ))
+    state.add_source(SourceReference(
+        "project_memory",
+        "archivo: cli/Main.kt, cli/commands/AnalyzeCmd.kt, "
+        "cli/commands/ExecuteCmd.kt, cli/commands/FormatCmd.kt, "
+        "cli/commands/ValidateCmd.kt",
+    ))
+
+    report = DeterministicAnalysisSummary().build(state)
+    section = report.split("## 6. Puntos de entrada y flujo de ejecución\n", 1)[1].split(
+        "\n\n## 7.", 1
+    )[0]
+
+    assert "entry points:" not in section
+    assert "archivo:" not in section
+    for command in ("ExecuteCmd.kt", "AnalyzeCmd.kt", "FormatCmd.kt", "ValidateCmd.kt"):
+        assert f"/commands/{command}`" in section
+    assert section.count("cli/src/main/kotlin/org/printscript/cli/Main.kt") == 1
+    assert all(f"## {number}." in report for number in range(1, 15))
 
 
 def test_missing_entry_points_are_reported_as_unconfirmed() -> None:

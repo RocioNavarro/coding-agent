@@ -176,10 +176,27 @@ class DeterministicAnalysisSummary:
                 structured.extend(item.strip() for item in payload.split(","))
         confirmed = (
             path for path in paths
-            if path.endswith("/Main.kt")
-            or ("/commands/" in path and path.endswith("Cmd.kt"))
+            if cls._is_canonical_source_path(path)
+            and (
+                path.endswith("/Main.kt")
+                or ("/commands/" in path and path.endswith("Cmd.kt"))
+            )
         )
-        return cls._unique((*structured, *confirmed))
+        return cls._unique(
+            path for path in (*structured, *confirmed)
+            if cls._is_canonical_source_path(path)
+        )
+
+    @staticmethod
+    def _is_canonical_source_path(value: str) -> bool:
+        """Acepta una ruta fuente Kotlin relativa, individual y sin texto adicional."""
+        if value != value.strip() or any(token in value for token in (",", "=", "\\")):
+            return False
+        if any(character.isspace() for character in value) or ":" in value:
+            return False
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.kt", value):
+            return False
+        return all(part not in {".", ".."} for part in value.split("/"))
 
     def _objective(
         self,
