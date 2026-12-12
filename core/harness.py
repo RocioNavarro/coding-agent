@@ -60,7 +60,7 @@ def run_planning_loop(
     )
 
     for _ in range(max_revisions):
-        response = llm_client.complete(planning_history, ())
+        response = llm_client.complete(planning_history, ()) # El segundo parámetro de llm_client.complete() le mando las tools, en plan mode no le paso nada
         plan = response.text.strip()
         if response.tool_calls:
             raise PlanningError("El LLM intentó usar tools durante la planificación.")
@@ -114,13 +114,18 @@ def run_internal_loop(
 
     for iteration in range(1, settings.max_iterations + 1):
         output(_format_iteration_heading(iteration))
+        """Consulta al modelo"""
         response = llm_client.complete(history, tool_registry.list_schemas())
+
+        """Guarda la rta"""
         history.append(response.assistant_message)
 
+        """Termina si no solicita tools"""
         if not response.tool_calls:
             return InternalLoopResult(response=response, iterations=iteration)
 
         iteration_evidence: list[str] = []
+        """Ejecuta las tools solicitadas por el modelo"""
         for tool_call in response.tool_calls:
             output(_describe_tool(tool_call.name, tool_call.arguments))
             output(f"Tool: {tool_call.name}")
@@ -146,6 +151,8 @@ def run_internal_loop(
                     json.dumps(execution.get("result"), ensure_ascii=False, default=str)
                 )
             output(f"Resultado:\n{_format_result(execution_payload)}")
+
+            """Devuelve resultados al modelo"""
             history.append(
                 Message(
                     role="tool",

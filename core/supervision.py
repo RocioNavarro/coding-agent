@@ -19,15 +19,15 @@ class SupervisedToolExecutor:
 
     def __init__(
         self,
-        registry: ToolRegistry,
-        settings: AgentSettings,
-        confirm: ConfirmationCallback | None = None,
+        registry: ToolRegistry, # Acceder a las definiciones y ejecutar las tools.
+        settings: AgentSettings, # Conocer la configuración de la sesión.
+        confirm: ConfirmationCallback | None = None, # Solicitar autorización al usuario.
         *,
-        policy_engine: PolicyEngine | None = None,
-        policy_context: PolicyContext | None = None,
-        observability: ObservabilityClient | None = None,
-        task_id: str | None = None,
-        parent_event_id: str | None = None,
+        policy_engine: PolicyEngine | None = None, # Evaluar las políticas de seguridad.
+        policy_context: PolicyContext | None = None, # Identificar el agente, workspace y permisos.
+        observability: ObservabilityClient | None = None, # Registrar información sobre las ejecuciones.
+        task_id: str | None = None, # Identificar la tarea actual.
+        parent_event_id: str | None = None, # Relacionar los eventos de observabilidad.
     ) -> None:
         self._registry = registry
         self._settings = settings

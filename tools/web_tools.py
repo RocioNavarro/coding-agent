@@ -8,11 +8,21 @@ from urllib.parse import urlparse
 
 from tavily import TavilyClient
 
-
+"""Para obtener información de varias fuentes sin saturar el contexto del LLM 
+porque el resultado de cada tool se incorpora al historial de mensajes, 
+que posteriormente se envía nuevamente al LLM."""
 DEFAULT_MAX_RESULTS = 5
+
+"""Para evitar solicitudes de búsqueda que no pidan ningún resultado."""
 MIN_RESULTS = 1
+
+"""Limitar la cantidad de información incorporada al contexto y controlar el consumo de tokens."""
 MAX_RESULTS = 10
+
+"""Para evitar que una consulta externa demore excesivamente la ejecución del harness."""
 SEARCH_TIMEOUT_SECONDS = 10.0
+
+"""Para obtener información breve y relevante sin cargar páginas web completas."""
 MAX_SNIPPET_LENGTH = 500
 
 
@@ -71,8 +81,8 @@ def web_search(query: str, max_results: int = DEFAULT_MAX_RESULTS) -> list[WebSe
             query=normalized_query,
             max_results=max_results,
             timeout=SEARCH_TIMEOUT_SECONDS,
-            include_answer=False,
-            include_raw_content=False,
+            include_answer=False, # No solicito una respuesta elaborada por Tavily, porque quiero que sea mi LLM quien interprete la información.
+            include_raw_content=False, # No solicito el contenido completo de las páginas web.
         )
     except Exception as error:
         raise WebSearchNetworkError(f"Error al consultar Tavily: {error}") from error
