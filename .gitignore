@@ -8,3 +8,4 @@ data/project_memory/
 .idea/
 agent.config.yaml
 *.iml
+*.egg-info/

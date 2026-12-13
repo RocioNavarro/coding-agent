@@ -1,0 +1,23 @@
+workspace:
+  path: workspace
+
+permissions:
+  read: true
+  write: true
+  run_commands: true
+  web_search: true
+
+commands: {}
+
+rag:
+  enabled: false
+
+memory:
+  enabled: false
+
+observability:
+  enabled: false
+
+web_search:
+  enabled: true
+  max_results: 5
