@@ -1,5 +1,6 @@
 """Tests de ejecución controlada de comandos."""
 
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -19,6 +20,17 @@ def isolated_workspace(
     return workspace
 
 
+def _python_command(script: str) -> str:
+    return f"{shlex.quote(sys.executable)} {shlex.quote(script)}"
+
+
+def test_python_command_preserves_spaces(monkeypatch: pytest.MonkeyPatch) -> None:
+    executable = "/ruta con espacios/.venv/bin/python"
+    monkeypatch.setattr(sys, "executable", executable)
+
+    assert shlex.split(_python_command("mi script.py")) == [executable, "mi script.py"]
+
+
 def test_returns_exit_code_stdout_and_stderr(isolated_workspace: Path) -> None:
     script = isolated_workspace / "result.py"
     script.write_text(
@@ -26,7 +38,7 @@ def test_returns_exit_code_stdout_and_stderr(isolated_workspace: Path) -> None:
         encoding="utf-8",
     )
 
-    result = run_command(f"{sys.executable} result.py")
+    result = run_command(_python_command("result.py"))
 
     assert result == {"exit_code": 3, "stdout": "salida\n", "stderr": "error\n"}
 
@@ -37,7 +49,7 @@ def test_runs_with_workspace_as_current_directory(
     script = isolated_workspace / "cwd.py"
     script.write_text("import os\nprint(os.getcwd())\n", encoding="utf-8")
 
-    result = run_command(f"{sys.executable} cwd.py")
+    result = run_command(_python_command("cwd.py"))
 
     assert result["exit_code"] == 0
     assert Path(result["stdout"].strip()) == isolated_workspace
@@ -152,7 +164,7 @@ def test_executes_python_file_inside_workspace(isolated_workspace: Path) -> None
         "print('hola desde workspace')\n", encoding="utf-8"
     )
 
-    result = run_command(f"{sys.executable} hello.py")
+    result = run_command(_python_command("hello.py"))
 
     assert result == {
         "exit_code": 0,
