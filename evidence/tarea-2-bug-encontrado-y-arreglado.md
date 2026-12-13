@@ -1,5 +1,7 @@
 # Evidencia — Tarea 2: bug real encontrado, arreglado y verificado en vivo
 
+> Registro histórico de julio de 2026. Las métricas y el modelo corresponden a esa etapa. Ver [validación final](validacion-final.md) y [traza de diciembre](entregable-7-langfuse.md).
+
 **Fecha:** 2026-07-20
 **Pedido:** "Explicame cómo PrintScript maneja la concurrencia y el multithreading en su
 intérprete, citando la especificación del lenguaje."

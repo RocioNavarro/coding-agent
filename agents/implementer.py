@@ -2,18 +2,24 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fnmatch import fnmatch
 from pathlib import Path
 from typing import Literal, Mapping, Sequence
 
 from agents.base import AgentContext, AgentExecutionError, AgentInput, BaseAgent
 from agents.context_manager import ContextManager, StateContextManager
+from core.behavior import BehaviorEvidence, requirements, return_expression
+from core.impact import VerifiedImpact
 from core.llm_client import LLMClient
 from core.task_state import SubagentResult, TaskState
-from core.models import EvidenceAssessment
+from core.models import EvidenceAssessment, Message
+from core.planned_operations import ExecutionAuthorization, PolicyPreflight
+from security.policy_engine import PolicyContext, PolicyEngine
 from security.evidence_policy import EvidenceContext, EvidenceSufficiencyPolicy
 from tools.registry import ToolRegistry
 
@@ -35,11 +41,14 @@ IMPLEMENTER_SYSTEM_PROMPT = """Sos Implementer, un agente de cambios localizados
 Trabajá únicamente con el pedido, plan aprobado, fragmentos seleccionados,
 convenciones, evidencia técnica y políticas incluidas. No inventes APIs ni supongas
 contenido ausente. Proponé reemplazos exactos y mínimos sobre archivos autorizados.
+Seleccioná el menor fragmento único que corrige el defecto, por ejemplo una expresión
+o sentencia. Conservá la firma y omití líneas sin cambios si el fragmento ya es único.
 No reescribas archivos completos, no modifiques locks sin autorización, no crees
-templates por lenguaje y no ejecutes tests: esa responsabilidad pertenece a Tester.
-Respondé sólo con JSON: summary, proposed_change, conventions_check (lista), changes
-(lista de objetos path, old_text, new_text, explanation), findings, recommendations,
-sources, files_relevant, blockers y confidence."""
+templates por lenguaje y no ejecutes tests: esa responsabilidad pertenece a Tester."""
+
+
+class ProposalFormatError(AgentExecutionError):
+    """Error estructural reparable con diagnóstico sin contenido del modelo."""
 
 
 class ImplementerBlockedError(AgentExecutionError):
@@ -104,6 +113,16 @@ class ScopedWritePolicy(WritePolicy):
             resolved.relative_to(self._root)
         except ValueError as error:
             raise ValueError("La ruta escapa del repositorio.") from error
+        if path.strip() != path or candidate.as_posix() != path or resolved != self._root / candidate:
+            raise ValueError("La ruta no es canónica o contiene enlaces simbólicos.")
+        if resolved.exists() and resolved.stat().st_nlink != 1:
+            raise ValueError("No se permiten archivos con enlaces múltiples.")
+        # Las restricciones base siguen vigentes aunque se personalicen los patrones.
+        decision = PolicyEngine().evaluate(
+            "read_file", {"path": path}, PolicyContext("implementer", self._root)
+        )
+        if decision.outcome != "allow":
+            raise ValueError(decision.reason)
         return resolved
 
 
@@ -111,6 +130,7 @@ class ScopedWritePolicy(WritePolicy):
 class FileFragment:
     path: str
     content: str
+    sha256: str
 
 
 @dataclass(frozen=True)
@@ -119,6 +139,7 @@ class LocalizedChange:
     old_text: str
     new_text: str
     explanation: str
+    sha256: str = ""
 
     def __post_init__(self) -> None:
         if not all(
@@ -145,6 +166,14 @@ class ImplementerResult:
 class ImplementerAgent(BaseAgent):
     """Genera y opcionalmente aplica reemplazos exactos en archivos autorizados."""
 
+    _OUTPUT_INSTRUCTION = """Respondé únicamente con un objeto JSON sin Markdown ni tools.
+Incluí estas cuatro claves obligatorias en el nivel superior:
+- summary: texto no vacío que resume la propuesta.
+- proposed_change: texto no vacío que describe la modificación concreta, no una lista ni objeto.
+- conventions_check: lista no vacía de textos no vacíos sobre convenciones comprobadas.
+- changes: lista no vacía de objetos con path, old_text, new_text y explanation de tipo texto.
+Cada reemplazo debe cambiar el texto original. No inventes datos ni fragmentos."""
+
     def __init__(
         self,
         *,
@@ -154,6 +183,7 @@ class ImplementerAgent(BaseAgent):
         minimum_evidence_confidence: float = 0.5,
         evidence_policy: EvidenceSufficiencyPolicy | None = None,
         name: str = "implementer",
+        policy_context: PolicyContext | None = None,
     ) -> None:
         super().__init__(
             name=name,
@@ -165,6 +195,7 @@ class ImplementerAgent(BaseAgent):
         if not 0 <= minimum_evidence_confidence <= 1:
             raise ValueError("minimum_evidence_confidence debe estar entre 0 y 1.")
         self.write_policy = write_policy
+        self.policy_context = policy_context
         self.context_manager = context_manager or StateContextManager()
         self.minimum_evidence_confidence = minimum_evidence_confidence
         self.evidence_policy = evidence_policy or EvidenceSufficiencyPolicy()
@@ -180,10 +211,14 @@ class ImplementerAgent(BaseAgent):
         available_tools: ToolRegistry | None = None,
         *,
         mode: ImplementationMode = "propose_only",
+        proposal: ImplementerResult | None = None,
+        authorization: ExecutionAuthorization | None = None,
     ) -> ImplementerResult:
         if mode not in {"propose_only", "apply_changes"}:
             raise ValueError("mode debe ser propose_only o apply_changes.")
         with self._error_guard(task_state, action="implementar"):
+            if mode == "propose_only":
+                task_state.invalidate_authorizations()
             self._verify_preconditions(task_state, mode)
             selected = self.context_manager.select(instruction, task_state, context)
             if not selected.files:
@@ -191,22 +226,23 @@ class ImplementerAgent(BaseAgent):
                     "Explorer y ContextManager no seleccionaron archivos relevantes."
                 )
             fragments = self._read_fragments(selected.files, instruction, task_state)
-            response = self.llm_client.complete(
-                self._build_implementation_context(
+            if mode == "apply_changes":
+                if proposal is None or proposal.mode != "propose_only" or authorization is None:
+                    raise ImplementerBlockedError("Falta propuesta autorizada por preflight.")
+                changes = proposal.changes
+                self._validate_changes(changes, selected.files, fragments)
+                modified = self._apply_changes(changes, task_state, authorization)
+                parsed = {"summary": proposal.summary, "proposed_change": proposal.proposed_change,
+                          "conventions_check": proposal.conventions_check}
+            else:
+                messages = self._build_implementation_context(
                     instruction, task_state, selected, fragments, mode
-                ),
-                (),
-            )
-            if response.tool_calls:
-                raise AgentExecutionError("Implementer no acepta tool calls del LLM.")
-            parsed = self._parse_response(response.text)
-            changes = parsed["changes"]
-            self._validate_changes(changes, selected.files, fragments)
-            modified = (
-                self._apply_changes(changes, fragments, task_state)
-                if mode == "apply_changes"
-                else ()
-            )
+                )
+                parsed = self._request_proposal(messages)
+                self._validate_changes(parsed["changes"], selected.files, fragments)
+                hashes = {fragment.path: fragment.sha256 for fragment in fragments}
+                changes = tuple(replace(c, sha256=hashes[c.path]) for c in parsed["changes"])
+                modified = ()
             subagent_result = self._to_subagent_result(
                 instruction, parsed, changes, modified
             )
@@ -233,15 +269,17 @@ class ImplementerAgent(BaseAgent):
         state: TaskState,
         *,
         validation_available: bool,
+        proposed_files: Sequence[str] | None = None,
+        proposed_changes: Sequence[LocalizedChange] = (),
     ) -> EvidenceAssessment:
         """Recolecta hechos disponibles y delega la clasificación a la política."""
         selected = self.context_manager.select(instruction, state)
-        targets = selected.files
+        targets = selected.files if proposed_files is None else tuple(proposed_files)
         existing: list[str] = []
         policy_risks: list[str] = []
         permissions_granted = bool(targets)
         for path in targets:
-            decision = self.write_policy.evaluate(path, targets)
+            decision = self.write_policy.evaluate(path, selected.files)
             if not decision.allowed:
                 permissions_granted = False
                 policy_risks.append(decision.reason)
@@ -252,14 +290,16 @@ class ImplementerAgent(BaseAgent):
                 permissions_granted = False
                 policy_risks.append(str(error))
 
+        # Una propuesta del propio Implementer no constituye evidencia de respaldo.
+        evidence_results = tuple(r for r in state.subagent_results if r.subagent_id != self.name)
         evidence_text = tuple(
             filter(
                 None,
                 (
                     *state.repository_findings,
-                    *(result.summary for result in state.subagent_results),
-                    *(item for result in state.subagent_results for item in result.findings),
-                    *(item for result in state.subagent_results for item in result.blockers),
+                    *(result.summary for result in evidence_results),
+                    *(item for result in evidence_results for item in result.findings),
+                    *(item for result in evidence_results for item in result.blockers),
                     *state.warnings,
                 ),
             )
@@ -269,11 +309,35 @@ class ImplementerAgent(BaseAgent):
             item for item, text in lowered
             if any(marker in text for marker in ("convención", "convention", "arquitectura"))
         )
-        impacts = tuple(item for item, text in lowered if "impact" in text)
-        ambiguities = tuple(item for item, text in lowered if "ambig" in text)
-        contradictions = tuple(item for item, text in lowered if "contradic" in text)
-        detected_risks = tuple(item for item, text in lowered if "riesgo" in text)
-        excessive = any("excesiv" in item.casefold() for item in detected_risks)
+        state.verified_impacts = (
+            self._verified_impact(state, targets, proposed_changes) if permissions_granted else ()
+        )
+        impacts = tuple(item.describe() for item in state.verified_impacts)
+        for item in impacts:
+            state.add_observation(f"Alcance verificado: {item}")
+        behaviors = [impact.behavior for impact in state.verified_impacts if impact.behavior]
+        conflicts = [reason for evidence in behaviors for reason in evidence.conflicts()]
+        ambiguities = []
+        detected_risks = []
+        excessive = False
+        for item, text in lowered:
+            # Una negación aislada no es una alerta. No descartar cláusulas posteriores.
+            text = re.sub(
+                r"\b(?:sin|no hay|no se detectaron|no se encontraron) "
+                r"(?:contradicciones|conflictos|ambigüedades|riesgos? excesivos?)"
+                r"(?: entre (?:las )?fuentes)?(?=\s*(?:[.,;]|$))", "", text,
+            )
+            if "ambig" in text:
+                ambiguities.append(item)
+            if "riesgo" in text:
+                detected_risks.append(item)
+                excessive |= "excesiv" in text
+            if re.search(r"contradic|\bconflict", text):
+                if not conflicts and any(b.explains(item, state.original_request) for b in behaviors):
+                    state.add_observation("Discrepancia respaldada entre código actual y contrato: " + item)
+                else:
+                    conflicts.append(item)
+        contradictions = tuple(dict.fromkeys(conflicts))
         context = EvidenceContext(
             component=", ".join(targets),
             expected_behavior="\n".join(
@@ -292,6 +356,69 @@ class ImplementerAgent(BaseAgent):
             risk_level="excessive" if excessive else "moderate" if detected_risks else "low",
         )
         return self.evidence_policy.evaluate(context)
+
+    def _verified_impact(
+        self, state: TaskState, targets: Sequence[str], changes: Sequence[LocalizedChange],
+    ) -> tuple[VerifiedImpact, ...]:
+        """Cada reemplazo debe corresponder a un componente inspeccionado independientemente."""
+        if not changes or set(targets) != {change.path for change in changes}:
+            return ()
+        evidence = []
+        contracts = [
+            source for result in state.subagent_results
+            if result.subagent_id == "researcher" and result.status == "completed"
+            for source in result.sources if source.origin in {"rag", "web", "project_memory"}
+            and source.summary and source in state.sources
+        ]
+        for change in changes:
+            try:
+                raw = self.write_policy.resolve(change.path).read_bytes()
+            except (OSError, ValueError):
+                return ()
+            if hashlib.sha256(raw).hexdigest() != change.sha256:
+                return ()
+            text = raw.decode("utf-8")
+            if text.count(change.old_text) != 1:
+                return ()
+            offset = text.index(change.old_text)
+            first = text.count("\n", 0, offset) + 1
+            last = first + change.old_text.count("\n")
+            scope = next((item for item in state.impact_scopes
+                          if item.path == change.path and item.digest == change.sha256
+                          and item.first_line <= first <= last <= item.last_line), None)
+            if scope is None or not scope.preserves_boundary(
+                text, text.replace(change.old_text, change.new_text, 1)
+            ):
+                return ()
+            # Una mención aislada del nombre no identifica un contrato de función.
+            subject = re.escape(scope.component) + (r"\s*\(" if scope.signature else r"(?!\w)")
+            # Un resumen de SourceReference se corta a 300 caracteres. Comparar el
+            # fragmento recuperado completo para no perder cláusulas posteriores.
+            clauses = tuple(
+                clause for fragment in state.research_fragments
+                if fragment.to_source() in contracts
+                for clause in requirements(scope.component, fragment)
+            )
+            references = tuple(dict.fromkeys(
+                [source.reference for source in contracts
+                 if re.search(r"(?<!\w)" + subject, source.summary)]
+                + [clause.reference for clause in clauses]
+            ))
+            if scope.kind in {"function", "file"} and not (scope.tests or references):
+                return ()
+            start = text.rfind("\n", 0, offset) + 1
+            end = text.find("\n", offset + len(change.old_text))
+            statement = text[start:end if end >= 0 else None]
+            behavior = BehaviorEvidence(
+                scope.path, return_expression(statement),
+                return_expression(statement.replace(change.old_text, change.new_text, 1)),
+                clauses, scope.criteria,
+            )
+            evidence.append(VerifiedImpact(
+                scope, first, last, text[offset:offset + len(change.old_text)],
+                state.original_request, references, behavior,
+            ))
+        return tuple(evidence)
 
     def _verify_preconditions(self, state: TaskState, mode: ImplementationMode) -> None:
         if not state.approved_plan:
@@ -329,9 +456,10 @@ class ImplementerAgent(BaseAgent):
             path = self.write_policy.resolve(relative)
             if not path.is_file():
                 raise AgentExecutionError(f"El archivo relevante '{relative}' no existe.")
-            content = path.read_text(encoding="utf-8")
+            raw = path.read_bytes()
+            content = raw.decode("utf-8")
             selected = self._select_fragment(content, keywords)
-            fragments.append(FileFragment(relative, selected))
+            fragments.append(FileFragment(relative, selected, hashlib.sha256(raw).hexdigest()))
             state.record_file_read(relative)
         return tuple(fragments)
 
@@ -398,26 +526,47 @@ class ImplementerAgent(BaseAgent):
         )
         return self.build_context(agent_input)
 
+    def _request_proposal(self, messages: list[Message]) -> dict:
+        """Permite una reparación de formato antes de evaluar o autorizar operaciones."""
+        for attempt in range(self._MAX_OUTPUT_ATTEMPTS):
+            response = self.llm_client.complete(messages, ())
+            if response.tool_calls:
+                raise AgentExecutionError("Implementer no acepta tool calls del LLM.")
+            try:
+                return self._parse_response(response.text)
+            except ProposalFormatError as error:
+                if attempt + 1 == self._MAX_OUTPUT_ATTEMPTS:
+                    raise
+                messages = [*messages, Message(
+                    "user", f"Formato inválido: {error} Devolvé el JSON completo corregido "
+                    "según el contrato original, sin inventar datos."
+                )]
+        raise AgentExecutionError("Se agotaron los intentos de propuesta.")
+
     @staticmethod
     def _parse_response(text: str) -> dict:
         try:
             payload = json.loads(text)
         except (json.JSONDecodeError, TypeError) as error:
-            raise AgentExecutionError("Implementer devolvió JSON inválido.") from error
+            raise ProposalFormatError("Implementer devolvió JSON inválido.") from error
         if not isinstance(payload, dict):
-            raise AgentExecutionError("La respuesta de Implementer debe ser un objeto.")
+            raise ProposalFormatError("La respuesta de Implementer debe ser un objeto.")
         required_text = ("summary", "proposed_change")
         for name in required_text:
-            if not isinstance(payload.get(name), str) or not payload[name].strip():
-                raise AgentExecutionError(f"El campo '{name}' debe ser texto no vacío.")
+            if name not in payload:
+                raise ProposalFormatError(f"Falta el campo obligatorio '{name}'.")
+            if not isinstance(payload[name], str):
+                raise ProposalFormatError(f"El campo '{name}' tiene tipo incorrecto, se espera texto.")
+            if not payload[name].strip():
+                raise ProposalFormatError(f"El campo '{name}' contiene texto vacío.")
         conventions = payload.get("conventions_check")
         raw_changes = payload.get("changes")
         if not isinstance(conventions, list) or not all(
             isinstance(item, str) and item.strip() for item in conventions
         ) or not conventions:
-            raise AgentExecutionError("conventions_check debe incluir al menos una comprobación.")
-        if not isinstance(raw_changes, list):
-            raise AgentExecutionError("changes debe ser una lista.")
+            raise ProposalFormatError("conventions_check debe incluir al menos una comprobación.")
+        if not isinstance(raw_changes, list) or not raw_changes:
+            raise ProposalFormatError("changes debe ser una lista no vacía.")
         try:
             changes = tuple(
                 LocalizedChange(
@@ -452,7 +601,7 @@ class ImplementerAgent(BaseAgent):
                 raise AgentExecutionError(
                     f"El cambio de '{change.path}' no pertenece al fragmento autorizado."
                 )
-            current = self.write_policy.resolve(change.path).read_text(encoding="utf-8")
+            current = self.write_policy.resolve(change.path).read_bytes().decode("utf-8")
             if current.count(change.old_text) != 1:
                 raise AgentExecutionError(
                     f"El texto objetivo de '{change.path}' debe aparecer exactamente una vez."
@@ -463,19 +612,54 @@ class ImplementerAgent(BaseAgent):
     def _apply_changes(
         self,
         changes: Sequence[LocalizedChange],
-        fragments: Sequence[FileFragment],
         state: TaskState,
+        authorization: ExecutionAuthorization,
     ) -> tuple[str, ...]:
-        updated: dict[str, str] = {}
-        for change in changes:
-            current = updated.get(change.path)
-            if current is None:
-                current = self.write_policy.resolve(change.path).read_text(encoding="utf-8")
-            updated[change.path] = current.replace(change.old_text, change.new_text, 1)
+        """Comprueba el lote entero y aplica reemplazos sobre la misma base leída."""
+        authorization.begin_write(state, changes)
+        scope = {path for result in state.subagent_results if result.subagent_id == "explorer"
+                 for path in result.files_relevant}
+        updated: dict[str, bytes] = {}
+        paths = tuple(dict.fromkeys(c.path for c in changes))
+
+        def read_base(path: str) -> bytes:
+            authorization.check(state)
+            decision = self.write_policy.evaluate(path, tuple(scope))
+            target = self.write_policy.resolve(path)
+            if not decision.allowed or target != authorization.workspace / path:
+                raise ImplementerBlockedError("Escritura fuera del alcance o workspace.")
+            if self.policy_context:
+                authorization.check_guard("write_file", PolicyPreflight(PolicyEngine(), self.policy_context))
+            content = target.read_bytes()
+            digest = hashlib.sha256(content).hexdigest()
+            if any(c.sha256 != digest for c in changes if c.path == path):
+                raise ImplementerBlockedError(f"El contenido autorizado cambió: {path}.")
+            return content
+
+        for path in paths:
+            original = read_base(path).decode("utf-8")
+            edits = []
+            for change in changes:
+                if change.path == path:
+                    if original.count(change.old_text) != 1:
+                        raise ImplementerBlockedError("El reemplazo dejó de ser unívoco.")
+                    start = original.index(change.old_text)
+                    edits.append((start, start + len(change.old_text), change.new_text))
+            boundary = len(original)
+            result = original
+            for start, end, text in sorted(edits, reverse=True):
+                if end > boundary:
+                    raise ImplementerBlockedError("Los cambios se superponen.")
+                result = result[:start] + text + result[end:]
+                boundary = start
+            updated[path] = result.encode("utf-8")
+
         for path, content in updated.items():
-            self.write_policy.resolve(path).write_text(content, encoding="utf-8")
+            read_base(path)
+            self.write_policy.resolve(path).write_bytes(content)
+            authorization.record_write(path, content)
             state.record_file_modified(path)
-        return tuple(updated)
+        return paths
 
     def _to_subagent_result(
         self,

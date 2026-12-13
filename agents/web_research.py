@@ -9,6 +9,7 @@ from time import perf_counter
 
 from core.research_ports import EvidenceFragment, WebSearchProvider
 from core.validation import normalize_domain
+from security.policy_engine import PolicyContext, PolicyEngine
 from tools.web_tools import WebSearchResult, web_search
 from core.observability import NoOpObservabilityClient, ObservabilityClient, ObservabilityEvent, emit_observation
 
@@ -101,12 +102,25 @@ class ConfiguredWebSearchProvider(WebSearchProvider):
         config: WebSearchConfig | None = None,
         *,
         backend: SearchBackend = web_search,
+        policy_context: PolicyContext | None = None,
         observability: ObservabilityClient | None = None,
     ) -> None:
         self.config = config or WebSearchConfig()
         self.backend = backend
+        self.policy_context = policy_context
         self.last_trace: WebSearchTrace | None = None
         self.observability = observability or NoOpObservabilityClient()
+
+    def _search(self, query: str) -> Sequence[WebSearchResult]:
+        """Verifica cada petición, incluida la ampliación tras la búsqueda prioritaria."""
+        if self.policy_context is not None:
+            decision = PolicyEngine().evaluate(
+                "web_search", {"query": query, "max_results": self.config.max_results},
+                self.policy_context,
+            )
+            if decision.outcome != "allow":
+                raise PermissionError(decision.reason)
+        return self.backend(query, self.config.max_results)
 
     def search(self, query: str, *, limit: int = 5) -> Sequence[EvidenceFragment]:
         return self.search_context(query, limit=limit)
@@ -129,14 +143,14 @@ class ConfiguredWebSearchProvider(WebSearchProvider):
         if priorities:
             prioritized_query = self._scoped_query(query, priorities)
             executed.append(prioritized_query)
-            raw_results.extend(self.backend(prioritized_query, self.config.max_results))
+            raw_results.extend(self._search(prioritized_query))
         broad_domains = self.config.allowed_domains
         valid_priority_count = len(self._unique_records(raw_results, priorities))
         if valid_priority_count < effective_limit or not priorities:
             broad_query = self._scoped_query(query, broad_domains) if broad_domains else query
             if broad_query not in executed:
                 executed.append(broad_query)
-                raw_results.extend(self.backend(broad_query, self.config.max_results))
+                raw_results.extend(self._search(broad_query))
 
         unique = self._unique_records(raw_results, priorities)
         found = tuple(

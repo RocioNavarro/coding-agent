@@ -1,6 +1,7 @@
 """Escenario integral: preflight deniega y detiene antes de cualquier escritura."""
 
 import json
+from unittest.mock import Mock
 
 from agents.orchestrator import MainAgent
 from agents.researcher import EvidenceFragment
@@ -10,7 +11,7 @@ from tests.integration.fakes import (
     StaticTaskAnalyzer,
 )
 from tests.integration.scenario_support import (
-    explorer_for, preflight_for, researcher_for,
+    build_tester, implementer_for, explorer_for, preflight_for, researcher_for,
 )
 
 
@@ -18,8 +19,13 @@ def test_denied_operation_safe_stops_before_apply_changes(
     blocked_operation_repository,
 ) -> None:
     observed = FakeObservability()
-    implementer = ForbiddenRunner("implementer apply_changes")
-    tester = ForbiddenRunner("tester")
+    implementer = implementer_for(
+        blocked_operation_repository.root, "protected/locked.txt", "unchanged", "changed"
+    )
+    implementer.run = Mock(wraps=implementer.run)
+    tester = build_tester(blocked_operation_repository.root, "check", ForbiddenRunner("executor"))
+    forbidden_test = ForbiddenRunner("tester")
+    tester.run = forbidden_test.run
     reviewer = ForbiddenRunner("reviewer")
     original = blocked_operation_repository.read("protected/locked.txt")
     agent = MainAgent(
@@ -52,13 +58,15 @@ def test_denied_operation_safe_stops_before_apply_changes(
 
     state = result.task_state
     assert result.status == "blocked"
-    assert implementer.calls == tester.calls == reviewer.calls == 0
+    assert [call.kwargs["mode"] for call in implementer.run.call_args_list] == ["propose_only"]
+    assert forbidden_test.calls == reviewer.calls == 0
     assert state.files_modified == ()
     assert state.commands_executed == ()
     assert state.tool_calls == ()
     assert blocked_operation_repository.read("protected/locked.txt") == original
     assert blocked_operation_repository.modified_files() == ()
-    assert len(state.planned_operations) == 1
+    assert len(state.planned_operations) == 2
+    assert state.planned_operations[1]["operation_type"] == "run_command"
     operation = state.planned_operations[0]
     assert operation["operation_type"] == "modify_file"
     assert operation["fingerprint"]

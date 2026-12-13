@@ -162,3 +162,21 @@ def test_rejects_non_serializable_tool_result() -> None:
 
     with pytest.raises(ValueError, match="no serializables"):
         state.to_json()
+
+
+def test_replanning_revokes_batch_and_preserves_structured_discovery() -> None:
+    state = TaskState.create("Validar")
+    state.record_detected_command("project-check", "project.toml")
+    state.approve_plan("Cambio mínimo")
+    state.record_planned_operations([{"operation_id": "1"}])
+    state.record_policy_preflight([{"outcome": "allow"}])
+    state.record_policy_approval("old-approval")
+    epoch = state.authorization_epoch
+
+    state.propose_plan("Cambio mínimo")
+
+    assert state.authorization_epoch > epoch
+    assert state.approved_plan is None
+    assert state.policy_approvals == state.planned_operations == state.policy_preflight == ()
+    restored = TaskState.from_json(state.to_json())
+    assert restored.detected_commands == (("project-check", "project.toml"),)

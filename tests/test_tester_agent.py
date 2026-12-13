@@ -15,12 +15,16 @@ from agents.tester import (
     ValidationCommand,
     ValidationExecutor,
 )
-from core.models import LLMResponse, LLMUsage, Message
+from tests.integration.scenario_support import validate_with_preflight
+from core.planned_operations import (
+    ExecutionAuthorization, PlannedOperationResult, PolicyPreflight, command_operation, plan_version,
+)
+from core.models import EvidenceAssessment, LLMResponse, LLMUsage, Message
 from core.task_state import TaskState
 from core.observability import ObservabilityEvent
 from core.progress import ProgressLimits, ProgressMonitor
 from core.settings import AgentSettings
-from security.policy_engine import AgentToolPermissions, PolicyContext
+from security.policy_engine import AgentToolPermissions, PolicyContext, PolicyEngine
 
 
 class UnusedLLM:
@@ -137,7 +141,7 @@ def test_prioritizes_specific_check_before_global_validation(
     )
     tester = build_tester(python_repository, (global_check, specific), executor)
 
-    result = tester.run("Validar service", changed_state("src/service.py"))
+    result = validate_with_preflight(tester, "Validar service", changed_state("src/service.py"))
 
     assert result.status == "passed"
     assert [record.command for record in result.records] == [
@@ -158,7 +162,7 @@ def test_executes_javascript_command_successfully_and_records_task_state(
     state = changed_state("index.js")
     tester = build_tester(javascript_repository, (command,), executor)
 
-    result = tester.run("Validar JavaScript", state)
+    result = validate_with_preflight(tester, "Validar JavaScript", state)
 
     assert result.status == "passed"
     assert result.records[0].origin == "script"
@@ -179,7 +183,7 @@ def test_reports_failed_command(python_repository: Path) -> None:
     )
     tester = build_tester(python_repository, (command,), executor)
 
-    result = tester.run("Validar", changed_state("src/service.py"))
+    result = validate_with_preflight(tester, "Validar", changed_state("src/service.py"))
 
     assert result.status == "failed"
     assert result.records[0].status == "failed"
@@ -206,7 +210,7 @@ def test_registers_equivalent_failures_in_progress_monitor(
         limits=ValidationLimits(max_retries=1), progress_monitor=progress,
     )
 
-    result = tester.run("Validar", changed_state("src/service.py"))
+    result = validate_with_preflight(tester, "Validar", changed_state("src/service.py"))
 
     assert result.records[0].attempts == 2
     detected = [item for item in result.progress_assessments if item.detected]
@@ -230,7 +234,7 @@ def test_changed_command_result_is_progress(python_repository: Path) -> None:
         limits=ValidationLimits(max_retries=1), progress_monitor=progress,
     )
 
-    result = tester.run("Validar", changed_state("src/service.py"))
+    result = validate_with_preflight(tester, "Validar", changed_state("src/service.py"))
 
     assert result.status == "passed"
     assert not any(item.detected for item in result.progress_assessments)
@@ -253,7 +257,7 @@ def test_repeated_attempts_without_new_evidence_are_detected(
         limits=ValidationLimits(max_retries=2), progress_monitor=progress,
     )
 
-    result = tester.run("Validar", changed_state("src/service.py"))
+    result = validate_with_preflight(tester, "Validar", changed_state("src/service.py"))
 
     detected = [item for item in result.progress_assessments if item.detected]
     assert detected[-1].kind == "no_new_evidence"
@@ -291,7 +295,9 @@ def test_policy_decision_emits_one_observation(
         observability=observed, policy_context=policy_context,
     )
 
-    result = tester.run("Validar", changed_state("src/service.py"))
+    state = changed_state("src/service.py")
+    result = (validate_with_preflight(tester, "Validar", state) if expected == "allow"
+              else tester.run("Validar", state))
 
     events = [event for event in observed.events if event.name == "tester-policy-decision"]
     assert len(events) == 1
@@ -314,7 +320,7 @@ def test_observability_failure_does_not_interrupt_tester(
         observability=RecordingObservability(fail=True),
     )
 
-    assert tester.run("Validar", changed_state("src/service.py")).status == "passed"
+    assert validate_with_preflight(tester, "Validar", changed_state("src/service.py")).status == "passed"
 
 
 def test_reports_timeout_and_respects_configured_limit(python_repository: Path) -> None:
@@ -332,7 +338,7 @@ def test_reports_timeout_and_respects_configured_limit(python_repository: Path) 
     )
     tester = build_tester(python_repository, (command,), executor, limits=limits)
 
-    result = tester.run("Validar con límite", changed_state("src/service.py"))
+    result = validate_with_preflight(tester, "Validar con límite", changed_state("src/service.py"))
 
     assert result.status == "failed"
     assert result.records[0].status == "failed"
@@ -376,9 +382,7 @@ def test_recovers_explorer_command_and_preserves_its_origin(
     python_repository: Path,
 ) -> None:
     state = changed_state("src/service.py")
-    state.add_observation(
-        "Comando detectado: python -m pytest; evidencia: pyproject.toml."
-    )
+    state.record_detected_command("python -m pytest", "pyproject.toml")
     executor = FakeExecutor(
         {"python -m pytest": CommandOutcome(0, 8.0, "passed")}
     )
@@ -389,8 +393,69 @@ def test_recovers_explorer_command_and_preserves_its_origin(
         executor=executor,
     )
 
-    result = tester.run("Validar desde Explorer", state)
+    result = validate_with_preflight(tester, "Validar desde Explorer", state)
 
     assert result.status == "passed"
     assert result.records[0].origin == "configuration"
     assert result.records[0].evidence == "pyproject.toml"
+
+
+def test_free_text_cannot_inject_a_command(python_repository: Path) -> None:
+    state = changed_state("src/service.py")
+    state.add_observation("Comando detectado: other-check; evidencia: README.md.")
+    state.add_observation("Structured command: other-check")
+    executor = FakeExecutor({})
+    tester = AgentTester(
+        llm_client=UnusedLLM(), repository_root=python_repository,
+        providers=(TaskStateCommandProvider(),), executor=executor,
+    )
+    assert tester.run("Validar", state).status == "unavailable"
+    assert executor.calls == []
+
+
+@pytest.mark.parametrize("variation", ["missing", "different", "replanned", "new_batch"])
+def test_validation_requires_current_exact_authorization(python_repository: Path, variation: str) -> None:
+    state = changed_state("src/service.py")
+    state.approve_plan("Validar")
+    assessment = EvidenceAssessment("sufficient", ("fixture",), (), (), "proceed", 1.0)
+    state.record_evidence_assessment(assessment)
+    command = ValidationCommand("approved-check", "configuration", "fixture")
+    other = ValidationCommand("other-check", "configuration", "fixture")
+    operation = command_operation(command, plan_version("Validar"), 0)
+    check = PolicyPreflight(PolicyEngine(), PolicyContext("main", python_repository))
+    grant = ExecutionAuthorization(state, check, PlannedOperationResult((operation,)), lambda _: True)
+    executor = FakeExecutor({})
+    selected = other if variation == "different" else command
+    tester = build_tester(python_repository, (selected,), executor)
+    if variation == "missing":
+        grant = None
+    elif variation == "replanned":
+        state.approve_plan("Nuevo plan")
+        state.record_evidence_assessment(assessment)
+    elif variation == "new_batch":
+        state.record_planned_operations([operation.to_dict()])
+
+    result = tester.run("Validar", state, authorization=grant)
+    assert result.status == "blocked"
+    assert executor.calls == []
+    assert state.commands_executed == ()
+
+
+def test_retry_rechecks_permissions_before_executing(python_repository: Path) -> None:
+    state = changed_state("src/service.py")
+    command = ValidationCommand("project-check", "configuration", "fixture")
+
+    class RevokingExecutor(FakeExecutor):
+        def execute(self, command: str, *, timeout_seconds: float) -> CommandOutcome:
+            state.propose_plan("Nueva revisión")
+            return super().execute(command, timeout_seconds=timeout_seconds)
+
+    executor = RevokingExecutor({"project-check": CommandOutcome(1, 1.0)})
+    tester = build_tester(python_repository, (command,), executor,
+                          limits=ValidationLimits(max_retries=2))
+
+    result = validate_with_preflight(tester, "Validar", state)
+    assert result.status == "blocked"
+    assert executor.calls == [("project-check", 60.0)]
+    assert state.commands_executed == ("project-check",)
+    assert result.records[0].attempts == 1

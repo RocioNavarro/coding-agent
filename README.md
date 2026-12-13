@@ -2,6 +2,8 @@
 
 **Inteligencia Artificial · Ingeniería Informática**
 
+**TP Final · [Auditoría de cumplimiento](docs/cumplimiento-tp2.md) · [Resultados verificados](evidence/validacion-final.md) · [Langfuse](evidence/entregable-7-langfuse.md) · [Reflexión](evidence/reflexion-final.md)**
+
 ## Índice
 
 1. [Descripción general](#descripción-general)
@@ -37,16 +39,16 @@ Para analizar un repositorio y rastrear las fuentes de las conclusiones, seguí 
 
 | Aspecto | TP1 · [main.py](main.py) | TP2 · [run_agent.py](run_agent.py) |
 |---|---|---|
-| Entrada | Conversación interactiva | Un pedido de análisis por invocación |
-| Coordinación | El modelo elige herramientas en cada iteración | MainAgent coordina Explorer y, con RAG configurado, Researcher |
+| Entrada | Conversación interactiva | Un pedido por invocación en `analysis` o `change` |
+| Coordinación | El modelo elige herramientas en cada iteración | MainAgent selecciona subagentes según la tarea y el modo |
 | Estado | Historial durante la sesión | TaskState por tarea y memoria persistente opcional |
-| Intervención humana | Plan y supervisión independientes | Revisión del plan después de la exploración inicial |
-| Alcance | Leer, escribir, ejecutar y buscar en la web | Analizar el código sin modificarlo ni ejecutar su build |
-| Demostración | Proyectos en `workspace/` | Checkout autorizado y documentación indexada |
+| Intervención humana | Plan y supervisión independientes | Revisión del plan y aprobación de operaciones en `change` |
+| Alcance | Leer, escribir, ejecutar y buscar en la web | Analizar o aplicar, validar y revisar cambios autorizados |
+| Demostración | Proyectos en `workspace/` | PrintScript para análisis y calculadora aislada para cambios |
 
 Ambos puntos de entrada conviven en la rama `coding-agent-P2`. El diseño completo
-del TP2 incluye Implementer, Tester y Reviewer. Los escenarios de integración
-ejercitan esas capacidades por separado del ejecutable de análisis.
+del TP2 incluye Implementer, Tester y Reviewer. La [CLI avanzada](#modos-de-ejecución-del-agente-avanzado)
+conecta esos tres agentes en el modo de modificación.
 
 ## Arquitectura general
 
@@ -182,7 +184,7 @@ valida como una ruta inválida. Usá una ruta absoluta existente para reemplazar
 | `CODING_AGENT_RAG_INDEX_PATH` | TP2 | Opcional | Destino del índice dentro del workspace | `.coding-agent/rag/index.json` |
 | `CODING_AGENT_MEMORY_PATH` | TP2 | Opcional | Directorio de memoria dentro del workspace | `.coding-agent/memory` |
 
-Modelo utilizado en las pruebas manuales informadas del TP1:
+Modelo utilizado en las pruebas manuales informadas del TP1 y del TP2:
 
 ```env
 OPENAI_MODEL=gpt-6-luna
@@ -194,7 +196,8 @@ Los modelos mencionados en evidencias históricas corresponden a esas corridas.
 En TP1, [PolicyEngine](security/policy_engine.py) comprueba `permissions.web_search`
 y `web_search.enabled` del YAML. El interruptor de entorno por sí solo no bloquea
 la herramienta del chat. En TP2, [Researcher](agents/researcher.py) puede usar
-Tavily con clave y el interruptor activo (por defecto `true`). Para trabajar
+Tavily con clave y el interruptor activo (por defecto `true`) cuando el YAML habilita
+la búsqueda y el perfil la permite. Para trabajar
 sin ese fallback, definí `CODING_AGENT_WEB_SEARCH_ENABLED=false`.
 La fábrica de Langfuse consulta el entorno. Sin activación o claves usa
 `NoOpObservabilityClient`, aunque el YAML declare observabilidad.
@@ -529,6 +532,100 @@ inspeccionarlos individualmente.
 
 ## Configuración y ejecución del TP2
 
+### Modos de ejecución del agente avanzado
+
+El usuario fija el límite de permisos al iniciar la CLI. El modelo clasifica el
+pedido dentro de esa sesión. El modo predeterminado es `analysis` y conserva la
+invocación anterior sin opciones.
+
+| Modo solicitado | Clasificación del LLM | Recorrido |
+|---|---|---|
+| `analysis` | `analysis` | Explorer y, si se requiere investigación, Researcher. |
+| `analysis` | `change` | Bloqueo antes de explorar, escribir código o validar. |
+| `change` | `analysis` | Análisis sin invocar Implementer, Tester ni Reviewer de cambios. |
+| `change` | `change` | Los cinco subagentes, sujetos a evidencia, permisos y aprobaciones. |
+
+```bash
+python run_agent.py "Explicame la arquitectura del repositorio"
+python run_agent.py --mode analysis "Explicame la arquitectura del repositorio"
+```
+
+Para PrintScript mantené el [perfil de análisis](#caso-de-uso-printscript).
+Para una modificación usá un proyecto propio, aislado y de confianza. El modo
+`change` exige desde el inicio lectura, `permissions.write: true`,
+`permissions.run_commands: true`, fuentes RAG habilitadas, un índice local
+compatible y Git con un directorio `.git` propio en la raíz del workspace.
+Seleccionar el modo conserva los permisos del YAML y las restricciones del perfil.
+
+### Demostración de cambio con los cinco agentes
+
+Desde la raíz de Coding Agent, con Git y el entorno virtual activo, ejecutá
+estos comandos en Bash. [El preparador](prepare_change_demo.py) crea un
+directorio temporal nuevo con una calculadora, un contrato, un test, un perfil,
+un YAML y un índice RAG local. Inicializa Git y agrega los tres archivos de la
+demo al índice de ese repositorio para que Reviewer pueda obtener el diff sin
+crear commits. Imprime la ruta de la configuración generada.
+
+```bash
+DEMO_CONFIG="$(python prepare_change_demo.py)" &&
+DEMO_ROOT="$(dirname "$DEMO_CONFIG")/calculator" &&
+printf 'Proyecto aislado: %s\n' "$DEMO_ROOT"
+```
+
+Comprobá el fallo inicial en esa carpeta. Se espera que la primera aserción
+reciba 20 en vez de 5.
+
+```bash
+(cd "$DEMO_ROOT" && python -B -m pytest -q -p no:cacheprovider test_calculator.py)
+```
+
+La ejecución interactiva requiere un modelo y una clave válidos. Las variables
+siguientes sólo se aplican a esta invocación. Verificá el workspace que muestra
+la CLI antes de aprobar.
+
+```bash
+CODING_AGENT_CONFIG="$DEMO_CONFIG" \
+CODING_AGENT_WORKSPACE="$DEMO_ROOT" \
+CODING_AGENT_RAG_INDEX_PATH="$DEMO_ROOT/.coding-agent/index.json" \
+CODING_AGENT_MEMORY_PATH="$DEMO_ROOT/.coding-agent/memory" \
+CODING_AGENT_OBSERVABILITY_ENABLED=false \
+CODING_AGENT_WEB_SEARCH_ENABLED=false \
+python run_agent.py --mode change "Corregí el bug de la calculadora en calculator.py y verificá sus tests."
+```
+
+1. Revisá el plan con `a`, `m` o `r`. Explorer debe identificar el archivo y
+   fundamentar el impacto. Researcher debe recuperar el contrato.
+2. Revisá cada reemplazo de Implementer. En la demo se espera que `return a * b`
+   pase a `return a / b`. El perfil protege el test y el contrato.
+3. Revisá el comando exacto de Tester. Cada operación requiere `s`, `si` o
+   `sí`. Una respuesta vacía, `n` u otra entrada rechazan la operación.
+   El rechazo de cualquier operación del lote impide la escritura de ese lote.
+4. Si se aprueba todo, se vuelve a validar la propuesta y se aplica sin
+   regenerarla. Tester ejecuta el comando con `shell=False`. Reviewer recibe
+   el diff de Git y los resultados. Para finalizar con éxito se requieren tests
+   aprobados y decisión `approved` de Reviewer.
+
+**Autorizar un comando no garantiza que el código ejecutado sea seguro.**
+El comando puede cargar scripts o plugins del proyecto. El entorno reducido de
+los procesos evita heredar las claves de proveedores, pero no aísla el sistema
+de archivos ni la red. Ejecutá sólo proyectos confiables. Un fallo de validación
+posterior a la escritura no revierte cambios automáticamente.
+
+Para verificar el resultado en forma independiente:
+
+```bash
+git -C "$DEMO_ROOT" diff -- calculator.py
+(cd "$DEMO_ROOT" && python -B -m pytest -q -p no:cacheprovider test_calculator.py)
+```
+
+Repetí la preparación para obtener otra copia intacta. Las decisiones del LLM
+pueden variar. Para una demostración reproducible sin claves, ejecutá la prueba
+integral que usa el modelo guionado con los cinco agentes, RAG, Git y pytest reales:
+
+```bash
+python -m pytest -q tests/integration/test_advanced_cli.py::test_five_agents_with_real_rag_pytest_and_git
+```
+
 ### Primer análisis sin RAG
 
 Usá una terminal sin variables heredadas del TP1. Creá el YAML local sólo si
@@ -633,18 +730,17 @@ repositorio desconocido" de la consigna. El agente se usa para:
 - generar un reporte de arquitectura citando qué es hallazgo del repositorio,
   qué viene del RAG y qué es inferencia propia.
 
-Deliberadamente **no** incluye modificar código ni ejecutar builds/tests de
-PrintScript: es un caso de uso de sólo análisis, más simple y menos dependiente
-de que el entorno de Gradle/Kotlin esté perfectamente configurado en la máquina
-de evaluación. Implementer, Tester y Reviewer siguen implementados y cubiertos
-por los escenarios de `tests/integration/`, pero no forman parte de este caso de
-uso concreto.
+El modo `analysis` permite estudiar PrintScript sin modificar su código ni ejecutar
+Gradle. La [calculadora aislada](#demostración-de-cambio-con-los-cinco-agentes)
+demuestra el recorrido de modificación con los cinco subagentes. El criterio de
+éxito de esa segunda demo exige un cambio localizado y autorizado, firma preservada,
+pytest satisfactorio y aprobación de Reviewer sobre el diff real.
 
 #### Objetivo concreto y criterio de éxito
 
 Pedirle al agente que explique la arquitectura de PrintScript y la
 responsabilidad de cada módulo (`lexer`, `parser`, `interpreter`, `formatter`,
-`linter`, `runner`, `cli`, `common`), citando tanto la especificación del
+`linter`, `runner`, `cli`, `common`, `token`), citando tanto la especificación del
 lenguaje (cátedra) como documentación de Kotlin, ambas indexadas por RAG.
 
 *Criterio de éxito*: el resultado debe citar al menos una fuente RAG concreta de
@@ -694,7 +790,7 @@ del YAML. La indexación escribe el índice y la memoria persiste entre tareas.
   export CODING_AGENT_CONFIG=agent.config.printscript.yaml
   export CODING_AGENT_WEB_SEARCH_ENABLED=false
   python -m rag.cli rag.manifest.printscript.json &&
-  python run_agent.py "Explicame la arquitectura, los módulos principales y el diseño de PrintScript. Citá las fuentes RAG de la especificación y de Kotlin que uses. Señalá si falta evidencia."
+  python run_agent.py --mode analysis "Explicame la arquitectura, los módulos principales y el diseño de PrintScript. Citá las fuentes RAG de la especificación y de Kotlin que uses. Señalá si falta evidencia."
 )
 ```
 
@@ -754,13 +850,14 @@ variables necesarias aunque también estén en `.env`.
 
 ### Flujo completo de una tarea multiagente
 
-Este flujo describe la orquestación con todas las dependencias conectadas. La rama de cambios se demuestra en los tests de integración.
+Este flujo describe la orquestación con todas las dependencias conectadas. La rama de cambios se verificó en la demo interactiva de calculadora y en los tests de integración.
 
 ```mermaid
 flowchart TD
-    Request[Pedido original] --> Analyze[Clasificar tarea]
-    Analyze --> MemoryQuery[Consultar memoria]
-    MemoryQuery --> Explore[Explorer completo o incremental]
+    Request[Pedido original] --> MemoryQuery[Cargar memoria si está habilitada]
+    MemoryQuery --> Analyze[Clasificar tarea]
+    Analyze -- cambio en analysis --> Stop
+    Analyze -- pedido permitido --> Explore[Explorer completo o incremental]
     Explore --> Research{¿Requiere investigación?}
     Research -- sí --> Sources[Memoria → RAG → evaluar → web si falta]
     Research -- no --> Plan
@@ -771,28 +868,34 @@ flowchart TD
     ReviewPlan -- aprobar --> Kind{¿Sólo análisis?}
     Kind -- sí --> AnalysisReview[Reviewer opcional]
     AnalysisReview --> Final[Presentar resultado]
-    Kind -- no --> Operations[PlannedOperationProvider]
-    Operations --> Preflight[PolicyPreflight]
-    Preflight -- deny --> Stop[Safe stop]
-    Preflight -- aprobación pendiente --> Approval[Aprobación por fingerprint]
-    Approval -- no --> Stop
-    Approval -- sí --> Evidence
-    Preflight -- allow --> Evidence[EvidenceSufficiencyPolicy]
+    Kind -- no --> Proposal[Implementer propose_only]
+    Proposal --> Commands[Tester prepara comandos]
+    Commands --> Evidence[EvidenceSufficiencyPolicy]
     Evidence -- partial --> More[Obtener más evidencia]
     More --> Evidence
-    Evidence -- insufficient --> Stop
-    Evidence -- sufficient --> Apply[Implementer apply_changes]
+    Evidence -- insufficient --> Stop[Detención controlada]
+    Evidence -- sufficient --> Operations[Operaciones exactas con huellas]
+    Operations --> Preflight[PolicyPreflight]
+    Preflight -- deny --> Stop
+    Preflight -- aprobación pendiente --> Approval[Aprobación por operación]
+    Approval -- no --> Stop
+    Approval -- sí --> Grant[ExecutionAuthorization]
+    Preflight -- allow --> Grant
+    Grant --> Apply[Implementer aplica la propuesta conservada]
     Apply --> RuntimePolicy[Política defensiva en ejecución]
     RuntimePolicy --> Test[Tester + ProgressMonitor]
     Test --> FinalReview[Reviewer]
-    FinalReview -- cambios --> Plan
-    FinalReview -- aprobado --> Final
+    FinalReview -- cambio concreto --> Plan
+    FinalReview -- faltan registros --> Records[Recuperar evidencia de ejecución]
+    Records -- reevaluación acotada --> FinalReview
+    FinalReview -- bloqueo --> Stop
+    FinalReview -- aprobado y validación exitosa --> Final
 ```
 
 ### Agente principal
 
 `MainAgent` coordina fases mediante Python normal. Crea `TaskState`, selecciona
-agentes, conserva el plan aprobado, ejecuta preflight antes de evidencia y escritura,
+agentes, conserva el plan aprobado, evalúa evidencia y ejecuta preflight antes de escribir,
 interpreta resultados de Tester/Reviewer, limita iteraciones y presenta bloqueos
 estructurados. La opción `review_analysis_tasks` permite revisar análisis sin
 habilitar Implementer ni escritura.
@@ -849,6 +952,12 @@ combina con un hash del workspace para mantener aislamiento.
 `ConfiguredSourceLoader` admite fuentes `local` y `url` declaradas. Los directorios
 locales requieren `patterns`. No se descubren fuentes implícitamente.
 
+Para PrintScript, el [perfil](profiles/printscript.yaml) y el
+[manifiesto de indexación](rag.manifest.printscript.json) identifican la especificación
+local y tres páginas oficiales de Kotlin. El manifiesto fija bloques de hasta
+1.500 caracteres, solapamiento de 150, separación por secciones y vectores de
+128 dimensiones.
+
 #### Chunking
 
 `SectionDocumentParser` reconoce encabezados Markdown. `WhitespaceNormalizer`
@@ -867,6 +976,12 @@ No equivale semánticamente a un modelo de embeddings entrenado.
 JSON versionado mediante reemplazo atómico. El indexador evita reindexar contenido
 sin cambios, deduplica chunks y puede podar documentos. El retriever devuelve
 identificadores, scores, documentos y trazabilidad de chunks recuperados/utilizados.
+
+En `analysis`, Researcher solicita hasta tres fragmentos por consulta y consolida
+hasta seis. La síntesis reserva hasta tres citas de documentos distintos entre
+las 16 fuentes principales. El aporte aparece en la sección 2 y la referencia
+en la 14. [Ejemplo con dos citas verificadas](evidence/validacion-final.md).
+La selección usa coincidencias textuales y puede omitir paráfrasis pertinentes.
 
 ### Detección de loops y falta de progreso
 
@@ -908,7 +1023,13 @@ resultado.
 Los eventos forman una jerarquía lógica con una observación raíz por tarea y eventos
 hijos por agente/componente. La sanitización es central y recursiva. Los errores del
 proveedor no interrumpen la tarea. `estimated_cost` permanece `None` si no existe una
-tabla explícita de precios. El sistema no inventa costos.
+tabla explícita de precios. La cifra del panel de Langfuse puede estar disponible aunque el estimador local
+no conozca la tarifa del modelo.
+
+En TP2, la raíz `orchestrated-task` permanece abierta hasta el fin de la tarea.
+Recibe el resultado, agentes, iteraciones, errores y consumo disponible.
+El contexto enlaza las observaciones hijas y la CLI vacía la cola al terminar.
+[Trazas verificadas y capturas](evidence/entregable-7-langfuse.md).
 
 ## Tests automatizados del TP2
 
@@ -919,7 +1040,7 @@ Para aislar la integración multiagente, usá:
 python -m pytest tests/integration -q
 ```
 
-En la verificación local pasaron **16 pruebas de integración**. Este subconjunto
+Este subconjunto
 incluye infraestructura y escenarios. Para revisar componentes por separado:
 
 ```bash
@@ -935,6 +1056,9 @@ deterministas:
 ```bash
 python -m pytest tests/integration/test_analysis_scenario.py -q
 python -m pytest tests/integration/test_simple_change_scenario.py -q
+python -m pytest tests/integration/test_change_authorization.py -q
+python -m pytest tests/integration/test_advanced_cli.py -q
+python -m pytest -q tests/test_analysis_citations.py tests/integration/test_langfuse_trace.py
 python -m pytest tests/integration/test_rag_scenario.py -q
 python -m pytest tests/integration/test_memory_scenario.py -q
 python -m pytest tests/integration/test_failed_command_scenario.py -q
@@ -947,27 +1071,23 @@ preflight.
 
 ## Suite completa de tests
 
-Desde la raíz, pytest también descubre pruebas en `workspace/`:
+La suite del agente incluye TP1 y TP2. Desde la raíz del proyecto:
 
 ```bash
-python -m pytest -q
+python -m pytest -q tests
+git diff --check
 ```
 
-La corrida informada antes de incorporar los cinco tests locales de palíndromos registró
-**503 aprobados en 3,42 s**, incluidos los 22 de comandos. El total depende de
-los archivos presentes. Para comparar alcances en la copia de trabajo revisada:
+**Verificación independiente de la autora** · 632 pruebas aprobadas en 15,32 s y
+`git diff --check` sin errores. La línea base de
+la autora era de 624 en 14,20 s. Se sumaron ocho [casos de políticas por llamada](tests/test_explorer_policy.py).
+Los tiempos varían entre corridas.
+La prueba de la calculadora temporal se ejecuta por separado en su workspace.
 
-| Comando | Qué incluye | Resultado local |
-|---|---|---|
-| `python -m pytest -q tests` | Agente TP1 y TP2 | 502 aprobados |
-| `python -m pytest -q tests workspace/bug_demo` | Agente y calculadora | 503 aprobados |
-| `python -m pytest -q -o pythonpath=workspace` | Descubrimiento completo con la raíz de importación de las demos | 508 aprobados con los cinco tests locales de palíndromos |
-
-Si generaste los tests de palíndromos con imports desde `palindrome_demo`,
-el comando sin opciones puede fallar durante la recolección desde la raíz.
-La tercera variante agrega `workspace` al path de importación sólo en esa
-corrida. No oculta fallos ni excluye pruebas. Los tiempos dependen del equipo.
-Revisá el contenido de las demos antes de ejecutar pruebas generadas.
+El comando `python -m pytest -q` también puede descubrir pruebas locales de
+`workspace/`. Si los tests de palíndromos importan desde `palindrome_demo`, usá
+`python -m pytest -q -o pythonpath=workspace`. Esta variante agrega la raíz de
+importación para esa corrida. Revisá las demos generadas antes de ejecutarlas.
 
 ## Evidencias de ejecución
 
@@ -979,38 +1099,41 @@ los modos, el prompt, las decisiones, las herramientas, los archivos afectados
 y el resultado observado. Conservá el código de salida y la salida relevante
 sin secretos. La prueba 8 queda como propuesta sin evidencia individual.
 
-### TP2 · PrintScript
+### TP2 · Resultados finales con GPT-6 Luna
 
-- [Tarea 1 · Arquitectura y módulos](evidence/tarea-1-analisis-arquitectura.md).
-  Distingue repositorio, memoria, RAG e inferencia. Registra dos fragmentos
-  utilizados de la página de sintaxis de Kotlin y observabilidad No-Op.
-  No acredita por sí sola una recuperación RAG de ambas fuentes objetivo.
-- [Tarea 2 · Diagnóstico de un fallo](evidence/tarea-2-bug-encontrado-y-arreglado.md).
-  Documenta un pedido con evidencia insuficiente y la corrección del manejo
-  de llamadas a herramientas en el agente.
-- [Entregable 7 · Traza de Langfuse](evidence/entregable-7-langfuse.md).
-  Registra una corrida instrumentada con Explorer, Researcher, llamadas
-  al modelo y recuperación RAG.
-- [Reflexión final](evidence/reflexion-final.md). Analiza dificultades reales,
-  correcciones y mejoras pendientes.
+| Ejecución | Resultado comprobado |
+|---|---|
+| [PrintScript](evidence/validacion-final.md#printscript-en-modo-analysis) | `completed`, nueve módulos, 14 secciones y citas de la especificación y de Kotlin. Sin cambios de código ni validaciones. |
+| [Calculadora](evidence/validacion-final.md#calculadora-aislada-en-modo-change) | Dos corridas `completed` con cinco subagentes, autorizaciones individuales, [pytest y revisión del diff](evidence/capturas/calculadora/09-pytest.png). |
+| [Controles](evidence/validacion-final.md#controles-y-recuperación) | Rechazos de escritura y comando, bloqueo por modalidad y recuperación de evidencia. |
+| [Memoria](evidence/validacion-final.md#memoria-y-segunda-tarea-de-printscript) | 18:05:34 · Cinco resultados con referencias a tareas anteriores. [Ejecución de memoria y RAG](evidence/entregable-7-langfuse.md#primera-ejecución--memoria-y-recuperación-rag) de 33,42 s, unos 59 mil tokens y USD 0,008. |
+| [Langfuse](evidence/entregable-7-langfuse.md) | 18:36:01 · [Traza principal](evidence/capturas/4be40a462d0d4aef13b46dc429bd6694/01-traza-principal.png) e informe con R1 y R2. 39,05 s con espera de aprobación incluida, unos 41 mil tokens y USD 0,005 mostrados. [Capturas verificadas](evidence/entregable-7-langfuse.md#capturas-para-la-entrega). |
 
-El índice histórico se describió con 68 fragmentos. El contenido remoto puede
-cambiar. Para reproducir el análisis, registrá las versiones de las fuentes,
-el resultado del indexador y qué fragmentos se citaron.
+La [auditoría](docs/cumplimiento-tp2.md) cruza los requisitos con sus pruebas.
+La [reflexión](evidence/reflexion-final.md) explica los problemas encontrados.
+Se conservan las dos tareas históricas sobre PrintScript de julio de 2026,
+[arquitectura](evidence/tarea-1-analisis-arquitectura.md) y
+[consulta sobre concurrencia](evidence/tarea-2-bug-encontrado-y-arreglado.md).
+Sus modelos, métricas y trazas corresponden a esa etapa.
 
 ## Seguridad y limitaciones
 
 ### Políticas de seguridad
 
 - Las tools locales están confinadas al workspace.
-- Se rechazan escapes `..`, rutas absolutas externas, symlinks de escape y archivos
-  sensibles como `.env`.
+- Las herramientas de archivos del TP1 comprueban escapes de ruta y archivos sensibles.
+  Las herramientas de Explorer tienen su propio registro de lectura.
 - `run_command` usa `shell=False`, cwd confinado y timeout.
 - Se bloquean comandos destructivos conocidos, wrappers, `git push`,
   `git reset --hard`, evaluación inline y argumentos con rutas externas.
 - Plan mode y Supervision mode agregan aprobación humana, pero no relajan políticas.
 - `PolicyPreflight` evalúa operaciones estructuradas antes de `apply_changes`.
-- Las políticas se vuelven a aplicar al ejecutar tools o comandos.
+- Las escrituras y validaciones de `change` se revalidan al ejecutarse.
+- Explorer valida cada llamada con `PolicyEngine` y filtra los archivos que pueden
+  aparecer en listados y búsquedas. Las lecturas permitidas no requieren intervención.
+  El fallback web también evalúa cada petición. Cuando el perfil exige una aprobación
+  que esos recorridos no pueden obtener, la operación queda bloqueada.
+  [Detalle de los controles](docs/cumplimiento-tp2.md#alcance-de-los-controles-por-llamada).
 - Los perfiles pueden agregar restricciones, nunca relajar reglas base.
 - Los secretos se sanitizan antes de observabilidad.
 

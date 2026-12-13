@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import json
 from time import perf_counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from collections.abc import Callable
 from typing import Literal, Protocol, Sequence
 
 from agents.analysis_summary import DeterministicAnalysisSummary
 from agents.base import AgentContext, AgentExecutionError
-from agents.implementer import ImplementerResult
+from agents.implementer import ImplementerResult, LocalizedChange
 from agents.project_memory import (
     MemoryCorruptionError,
     ProjectMemory,
@@ -18,19 +18,21 @@ from agents.project_memory import (
 )
 from agents.researcher import ResearcherResult
 from agents.reviewer import ReviewerResult
-from agents.tester import TesterResult
+from agents.tester import TesterResult, ValidationCommand
+from security.policy_engine import PolicyContext, PolicyEngine
 from core.llm_client import LLMClient
 from core.models import EvidenceAssessment, Message, PlanReview
 from core.task_state import ErrorRecord, SourceReference, SubagentResult, TaskState
 from core.profiles import ProjectProfile
 from core.observability import (
     NoOpObservabilityClient, ObservabilityClient, ObservabilityEvent,
-    emit_observation, observation_context,
+    emit_observation, observation_context, observation_step, task_observation,
 )
 from core.progress import ProgressAssessment
 from core.planned_operations import (
     PlannedOperation, PlannedOperationProvider, PolicyPreflight,
-    StructuredPlannedOperationProvider,
+    StructuredPlannedOperationProvider, ExecutionAuthorization, command_operation, plan_version,
+    change_operation, PlannedOperationResult,
 )
 
 
@@ -75,8 +77,11 @@ class ResearcherRunner(Protocol):
 
 
 class ImplementerRunner(Protocol):
+    policy_context: PolicyContext | None
+
     def assess_evidence(
-        self, instruction: str, task_state: TaskState, *, validation_available: bool
+        self, instruction: str, task_state: TaskState, *, validation_available: bool,
+        proposed_files: Sequence[str], proposed_changes: Sequence[LocalizedChange],
     ) -> EvidenceAssessment:
         ...
 
@@ -85,6 +90,19 @@ class ImplementerRunner(Protocol):
 
 
 class TesterRunner(Protocol):
+    def prepare_commands(
+        self, state: TaskState, files: Sequence[str]
+    ) -> tuple[ValidationCommand, ...]:
+        ...
+
+    def verify_selection(
+        self, state: TaskState, files: Sequence[str], commands: tuple[ValidationCommand, ...]
+    ) -> None:
+        ...
+
+    def command_guard(self) -> PolicyPreflight:
+        ...
+
     def run(self, instruction: str, task_state: TaskState, *args: object, **kwargs: object) -> TesterResult:
         ...
 
@@ -111,6 +129,13 @@ class TextResultPresenter:
             f"{self._bounded(result.summary or result.result or 'sin resumen')}"
             for result in state.subagent_results
         ) or "- Ninguno."
+        failures = [
+            f"- {error.component}: falló durante {error.phase}"
+            for error in state.errors
+            if error.component in {"explorer", "researcher", "implementer", "tester", "reviewer"}
+        ]
+        if failures:
+            agents += "\nErrores de ejecución:\n" + "\n".join(failures)
         files = "\n".join(f"- {path}" for path in state.files_modified) or "- Ninguno."
         checks = "\n".join(
             f"- {call.arguments.get('command', call.tool_name)}: "
@@ -118,20 +143,41 @@ class TextResultPresenter:
             for call in state.tool_calls
             if call.tool_name == "validation_command"
         ) or "- No se ejecutaron checks."
+        roles = {}
+        for impact in state.verified_impacts:
+            roles["repository", impact.scope.path] = "código observado"
+            for path in impact.scope.tests:
+                roles["repository", path] = "test relacionado"
+            if impact.behavior:
+                for clause in impact.behavior.requirements:
+                    roles["rag", clause.reference] = f"requisito: {clause.document or clause.reference}"
         visible_sources = []
         seen_references = set()
-        for source in state.sources:
-            if source.reference in seen_references or source.reference in (state.final_result or ""):
+        for source in sorted(state.sources, key=lambda s: (s.origin, s.reference) not in roles):
+            key = (source.origin, source.reference)
+            if key in seen_references or (not state.inspect_changes
+                    and source.reference in (state.final_result or "")):
                 continue
-            seen_references.add(source.reference)
+            seen_references.add(key)
             visible_sources.append(source)
             if len(visible_sources) >= self.MAX_SOURCES:
                 break
+
+        def source_role(source: SourceReference) -> str:
+            if source.origin == "inference":
+                return "inferido"
+            if source.origin == "rag" and not state.inspect_changes:
+                return "consultado"
+            return "utilizado"
+
         sources = "\n".join(
-            f"- [{'inferido' if source.origin == 'inference' else 'utilizado'}:"
+            f"- [{source_role(source)}:"
             f"{source.origin}] {source.reference}"
+            + (f" ({roles[source.origin, source.reference]})" if (source.origin, source.reference) in roles else "")
             for source in visible_sources
         ) or "- Ya incluidas en el informe."
+        rag_scope = ("recuperado/utilizado" if state.inspect_changes else
+                     "utilizados por el recuperador, citas en el informe")
         rag_traces = "\n".join(
             f"- {self._rag_summary(observation.removeprefix('RAG trace: '))}"
             for observation in state.observations
@@ -145,7 +191,7 @@ class TextResultPresenter:
         return (
             f"{state.final_result}\n\nResultados:\n{agents}\n\n"
             f"Archivos modificados:\n{files}\n\nValidaciones:\n{checks}\n\n"
-            f"Fuentes:\n{sources}\n\nTrazabilidad RAG (recuperado/utilizado):\n"
+            f"Fuentes:\n{sources}\n\nTrazabilidad RAG ({rag_scope}):\n"
             f"{rag_traces}\n\nTrazabilidad web (encontrado/utilizado):\n{web_traces}"
         )
 
@@ -243,7 +289,9 @@ class LLMPlanGenerator:
             Message(
                 "system",
                 "Generá un plan numerado, concreto y verificable usando sólo la "
-                "evidencia provista. No asumas tecnologías ni ejecutes acciones.",
+                "evidencia provista. No asumas tecnologías. Durante la planificación no uses herramientas ni "
+                "ejecutes acciones. Las limitaciones individuales de Explorer y "
+                "Researcher no son restricciones globales. Seguí security_constraints.",
             ),
             Message("user", json.dumps(evidence, ensure_ascii=False)),
         ]
@@ -302,9 +350,10 @@ class LLMPlanGenerator:
                 ]
             )
         )[: self.MAX_UNCERTAINTIES]
+        task_type = self._task_type(state)
         evidence: dict[str, object] = {
             "request": state.original_request,
-            "task_type": self._task_type(state),
+            "task_type": task_type,
             "agent_summaries": summaries,
             "confirmed_modules": modules,
             "main_dependencies": dependencies,
@@ -313,6 +362,13 @@ class LLMPlanGenerator:
             "sources": sources,
             "uncertainties": [self._bounded(item) for item in uncertainties],
             "security_constraints": [
+                "Explorer inspecciona y Researcher aporta evidencia técnica.",
+                "Implementer puede aplicar únicamente modificaciones autorizadas.",
+                "Planificá la validación con Tester, que puede ejecutar comandos "
+                "permitidos y autorizados. No presupongas que los tests están prohibidos.",
+                "Respetá YAML, perfil y preflight. Aprobar el plan no autoriza "
+                "operaciones. Cada escritura y comando requiere autorización individual.",
+            ] if task_type == "change" else [
                 "Sólo lectura.",
                 "No modificar archivos.",
                 "No ejecutar comandos, builds ni tests.",
@@ -419,7 +475,7 @@ class MainAgent:
         *,
         task_analyzer: TaskAnalyzer,
         plan_generator: PlanGenerator,
-        explorer: ExplorerRunner,
+        explorer: ExplorerRunner, # El constructor recibe los 5 agentes como dependencias
         researcher: ResearcherRunner | None,
         implementer: ImplementerRunner | None,
         tester: TesterRunner | None,
@@ -430,16 +486,16 @@ class MainAgent:
         minimum_evidence_confidence: float = 0.5,
         observability: ObservabilityClient | None = None,
         profile: ProjectProfile | None = None,
+        allow_changes: bool = True,
         review_analysis_tasks: bool = False,
         operation_provider: PlannedOperationProvider | None = None,
         policy_preflight: PolicyPreflight | None = None,
-        max_intent_attempts: int = 1,
-        use_propose_only_for_intent: bool = False,
     ) -> None:
         if max_iterations < 1:
             raise ValueError("max_iterations debe ser al menos 1.")
         if not 0 <= minimum_evidence_confidence <= 1:
             raise ValueError("minimum_evidence_confidence debe estar entre 0 y 1.")
+        self.allow_changes = allow_changes
         self.task_analyzer = task_analyzer
         self.plan_generator = plan_generator
         self.analysis_plan_generator = DeterministicAnalysisPlanGenerator()
@@ -459,14 +515,8 @@ class MainAgent:
         if not isinstance(review_analysis_tasks, bool):
             raise ValueError("review_analysis_tasks debe ser booleano.")
         self.review_analysis_tasks = review_analysis_tasks
-        if max_intent_attempts < 1:
-            raise ValueError("max_intent_attempts debe ser al menos 1.")
         self.operation_provider = operation_provider or StructuredPlannedOperationProvider()
         self.policy_preflight = policy_preflight
-        self.max_intent_attempts = max_intent_attempts
-        if not isinstance(use_propose_only_for_intent, bool):
-            raise ValueError("use_propose_only_for_intent debe ser booleano.")
-        self.use_propose_only_for_intent = use_propose_only_for_intent
 
     def run(
         self,
@@ -478,17 +528,22 @@ class MainAgent:
     ) -> OrchestrationResult:
         state = TaskState.create(request, task_id=task_id)
         self._task_started = perf_counter()
-        root_id = f"task:{state.task_id}"
-        emit_observation(
-            self.observability,
-            ObservabilityEvent(
-                "task", "orchestrated-task", event_id=root_id,
-                task_id=state.task_id,
-                payload={"request": request, "phase": "analysis",
-                         "project": {"kind": "repository"}},
-            ),
+        root = ObservabilityEvent(
+            "task", "orchestrated-task", event_id=f"task:{state.task_id}",
+            task_id=state.task_id,
+            payload={"request": request, "phase": "analysis",
+                     "mode": "change" if self.allow_changes else "analysis",
+                     "project": {"kind": "repository"}},
         )
+        with task_observation(self.observability, root):
+            return self._run_task(state, request, review_plan, approve_operation)
+
+    def _run_task(
+        self, state: TaskState, request: str, review_plan: PlanReviewer,
+        approve_operation: OperationApprover | None,
+    ) -> OrchestrationResult:
         selected: list[str] = []
+        iteration = 0
         self._memory_available = True
         try:
             if self.project_memory is not None:
@@ -506,22 +561,31 @@ class MainAgent:
             state.set_status("running")
             state.set_phase("analysis")
             started = perf_counter()
-            analysis = self.task_analyzer.analyze(request)
+            with observation_step("task-classification") as step:
+                analysis = self.task_analyzer.analyze(request)
+                step["kind"] = analysis.kind
+            if analysis.kind == "change" and self.allow_changes is not True:
+                return self._blocked(
+                    state, selected, 0,
+                    "El modo analysis bloquea modificaciones. Usá --mode change "
+                    "con un workspace autorizado para solicitar cambios.",
+                )
             print(f"[Metrics] Analyzer duration={perf_counter() - started:.2f}s")
             state.add_observation(
                 f"Tarea clasificada como {analysis.kind}: {analysis.rationale}"
             )
 
             state.set_phase("exploration")
+            state.inspect_changes = analysis.kind == "change"
             profile_context = self._profile_context(state)
             with observation_context(
                 task_id=state.task_id,
                 parent_event_id=f"{state.task_id}:explorer:0", agent="explorer",
             ):
                 started = perf_counter()
+                selected.append("explorer")
                 exploration = self.explorer.run(request, state, profile_context)
                 print(f"[Metrics] Explorer duration={perf_counter() - started:.2f}s")
-            selected.append("explorer")
             self._record_agent(state, "explorer", 0)
             if exploration.status != "completed":
                 return self._blocked(
@@ -538,8 +602,8 @@ class MainAgent:
                     task_id=state.task_id,
                     parent_event_id=f"{state.task_id}:researcher:0", agent="researcher",
                 ):
+                    selected.append("researcher")
                     research = self.researcher.run(request, state, profile_context)
-                selected.append("researcher")
                 self._record_agent(state, "researcher", 0)
                 if research.subagent_result.status != "completed":
                     return self._blocked(
@@ -564,7 +628,9 @@ class MainAgent:
                     if analysis.kind == "analysis"
                     else self.plan_generator
                 )
-                plan = planner.generate(state, feedback=feedback)
+                with observation_step("plan-generation", iteration=iteration) as step:
+                    plan = planner.generate(state, feedback=feedback)
+                    step["plan"] = plan
                 chars = len(plan)
                 print(
                     f"[Metrics] PlanGenerator context_chars={chars} "
@@ -573,10 +639,12 @@ class MainAgent:
                     f"mode={'deterministic' if analysis.kind == 'analysis' else 'llm'}"
                 )
                 state.propose_plan(plan)
-                decision: PlanReview = review_plan(plan)
+                with observation_step("plan-review", iteration=iteration) as step:
+                    decision: PlanReview = review_plan(plan)
+                    step["decision"] = decision.action
                 if decision.action == "reject":
                     state.set_status("rejected")
-                    state.set_final_result("El usuario rechazó el plan; no se realizaron cambios.")
+                    state.set_final_result("El usuario rechazó el plan. No se aplicó ese plan.")
                     return self._result("rejected", state, iteration, selected)
                 if decision.action == "modify":
                     if not decision.modification:
@@ -593,17 +661,15 @@ class MainAgent:
                 if analysis.kind == "analysis":
                     started = perf_counter()
                     analysis_summary = self._analysis_summary(state)
-                    source_count = len({
-                        (source.origin, source.reference) for source in state.sources
-                        if source.origin != "inference"
-                    })
+                    bibliography = analysis_summary.partition("## 14. Fuentes principales")[2]
+                    source_count = sum(line.startswith("- [") for line in bibliography.splitlines())
                     print(
                         f"[Metrics] AnalysisSummary "
                         f"duration={perf_counter() - started:.2f}s "
                         f"output_chars={len(analysis_summary)} "
                         f"approx_tokens={(len(analysis_summary) + 3) // 4} "
                         f"sections={analysis_summary.count('## ')} "
-                        f"sources={min(source_count, DeterministicAnalysisSummary.MAX_SOURCES)}"
+                        f"sources={source_count}"
                     )
                     if self.review_analysis_tasks:
                         if self.reviewer is None:
@@ -618,10 +684,10 @@ class MainAgent:
                             parent_event_id=f"{state.task_id}:reviewer:{iteration}",
                             agent="reviewer",
                         ):
+                            selected.append("reviewer")
                             review = self.reviewer.run(
                                 "Revisar el resultado del análisis", state
                             )
-                        selected.append("reviewer")
                         self._record_agent(state, "reviewer", iteration)
                         if review.decision != "approved":
                             return self._blocked(state, selected, iteration, review.summary)
@@ -635,21 +701,47 @@ class MainAgent:
                         state, selected, iteration, "Implementer no está configurado."
                     )
 
-                if self.policy_preflight is not None:
-                    blocked = self._run_policy_preflight(
-                        state, selected, iteration, approve_operation
-                    )
-                    if blocked is not None:
-                        return blocked
+                if self.policy_preflight is None:
+                    return self._blocked(state, selected, iteration, "Falta PolicyPreflight.")
+                if self.tester is None or self.reviewer is None:
+                    return self._blocked(state, selected, iteration, "Falta Tester o Reviewer.")
+
+                selected.append("implementer")
+                with observation_context(
+                    task_id=state.task_id, parent_event_id=f"{state.task_id}:implementer:{iteration}",
+                    agent="implementer",
+                ):
+                    proposal = self.implementer.run(request, state, mode="propose_only")
+                targets = tuple(dict.fromkeys(change.path for change in proposal.changes))
+                if not targets:
+                    return self._blocked(state, selected, iteration, "Propuesta sin cambios.")
+                commands = self.tester.prepare_commands(state, targets)
+                if not commands:
+                    return self._blocked(state, selected, iteration, "Sin comandos de validación.")
 
                 state.set_phase("evidence_assessment")
                 with observation_context(
                     task_id=state.task_id,
                     parent_event_id=f"task:{state.task_id}", agent="main",
                 ):
-                    assessment = self._assess_evidence(request, state)
+                    assessment = self._assess_evidence(request, state, targets, proposal.changes)
                 if assessment.status == "partial":
                     missing_evidence = set(assessment.missing_information)
+                    # Una ruta prohibida no se debe intentar recuperar mediante Explorer.
+                    if "impacto del cambio" in missing_evidence:
+                        version = plan_version(state.approved_plan)
+                        intent = PlannedOperationResult(tuple(
+                            change_operation(change, version, index)
+                            for index, change in enumerate(proposal.changes)
+                        ))
+                        check = self._effective_preflight().evaluate(intent)
+                        if check.outcome == "deny":
+                            state.record_planned_operations([op.to_dict() for op in intent.operations])
+                            state.record_policy_preflight([d.to_dict() for d in check.decisions])
+                            self._observe_preflight(state, intent, check)
+                            return self._blocked(state, selected, iteration, next(
+                                d.reason for d in check.decisions if d.outcome == "deny"
+                            ))
                     if missing_evidence & {
                         "convenciones del componente", "impacto del cambio",
                         "archivos objetivo", "archivos objetivo existentes",
@@ -660,8 +752,22 @@ class MainAgent:
                             parent_event_id=f"{state.task_id}:explorer:{iteration}",
                             agent="explorer",
                         ):
-                            self.explorer.run(request, state, profile_context)
-                        selected.append("explorer")
+                            recovery = (
+                                f"{request}\nRecuperá evidencia faltante: "
+                                f"{', '.join(sorted(missing_evidence))}. "
+                                f"Archivos propuestos: {', '.join(targets)}. "
+                                "Identificá el componente afectado, comportamiento actual y "
+                                "esperado, alcance, firma que conservar, tests y consumidores. "
+                                "Citá rutas comprobadas. Separá incertidumbres y posibles "
+                                "efectos secundarios de hechos verificados."
+                            )
+                            selected.append("explorer")
+                            recovered = self.explorer.run(
+                                recovery, state, replace(profile_context, files=targets)
+                            )
+                            if recovered.status != "completed":
+                                return self._blocked(state, selected, iteration,
+                                                     "Explorer no completó la recuperación.")
                         self._record_agent(state, "explorer", iteration)
                     if "fuentes de respaldo" in missing_evidence and self.researcher is not None:
                         state.set_phase("research")
@@ -670,45 +776,38 @@ class MainAgent:
                             parent_event_id=f"{state.task_id}:researcher:{iteration}",
                             agent="researcher",
                         ):
+                            selected.append("researcher")
                             self.researcher.run(request, state, profile_context)
-                        selected.append("researcher")
                         self._record_agent(state, "researcher", iteration)
                     state.set_phase("evidence_assessment")
                     with observation_context(
                         task_id=state.task_id,
                         parent_event_id=f"task:{state.task_id}", agent="main",
                     ):
-                        assessment = self._assess_evidence(request, state)
+                        assessment = self._assess_evidence(request, state, targets, proposal.changes)
                 if assessment.status != "sufficient":
                     return self._blocked(
                         state, selected, iteration,
                         self._evidence_blocked_reason(assessment),
                     )
 
-                missing = [
-                    name
-                    for name, agent in (
-                        ("Tester", self.tester),
-                        ("Reviewer", self.reviewer),
-                    )
-                    if agent is None
-                ]
-                if missing:
-                    return self._blocked(
-                        state, selected, iteration,
-                        f"Faltan agentes requeridos: {', '.join(missing)}.",
-                    )
-
+                authorization = self._run_policy_preflight(
+                    state, proposal, commands, approve_operation
+                )
+                self.tester.verify_selection(state, targets, commands)
                 state.set_phase("implementation")
                 with observation_context(
                     task_id=state.task_id,
                     parent_event_id=f"{state.task_id}:implementer:{iteration}",
                     agent="implementer",
                 ):
-                    implementation = self.implementer.run(
-                        request, state, mode="apply_changes"
-                    )
-                selected.append("implementer")
+                    selected.append("implementer")
+                    with observation_step("apply-changes", kind="tool") as step:
+                        implementation = self.implementer.run(
+                            request, state, mode="apply_changes", proposal=proposal,
+                            authorization=authorization,
+                        )
+                        step["files_modified"] = implementation.files_modified
                 self._record_agent(state, "implementer", iteration)
                 if not implementation.files_modified:
                     return self._blocked(
@@ -722,10 +821,11 @@ class MainAgent:
                     task_id=state.task_id,
                     parent_event_id=f"{state.task_id}:tester:{iteration}", agent="tester",
                 ):
+                    selected.append("tester")
                     testing = self.tester.run(
-                        "Validar los cambios aplicados", state, profile_context
+                        "Validar los cambios aplicados", state, profile_context,
+                        commands=commands, authorization=authorization,
                     )
-                selected.append("tester")
                 self._record_agent(state, "tester", iteration)
 
                 progress = self._progress_recommendation(testing)
@@ -746,25 +846,50 @@ class MainAgent:
 
                 state.set_phase("review")
                 assert self.reviewer is not None
-                with observation_context(
-                    task_id=state.task_id,
-                    parent_event_id=f"{state.task_id}:reviewer:{iteration}", agent="reviewer",
-                ):
-                    review = self.reviewer.run("Revisar el resultado completo", state)
-                selected.append("reviewer")
-                self._record_agent(state, "reviewer", iteration)
-                if review.decision == "approved" and testing.status == "passed":
+                previous_diff = None
+                for attempt in range(2):
+                    suffix = ":evidence" if attempt else ""
+                    instruction = (
+                        "Reevaluá la solicitud de evidencia anterior usando el registro del lote. "
+                        "Contrastá aprobaciones, origen del comando y efectos. Si la duda persiste, "
+                        "indicá qué comprobante falta. No solicites cambios para generar registros."
+                        if attempt else "Revisar el resultado completo"
+                    )
+                    with observation_context(
+                        task_id=state.task_id, agent="reviewer",
+                        parent_event_id=f"{state.task_id}:reviewer:{iteration}{suffix}",
+                    ):
+                        selected.append("reviewer")
+                        review = self.reviewer.run(
+                            instruction, state, authorization=authorization,
+                            commands=commands, testing=testing, previous_diff=previous_diff,
+                        )
+                    self._record_agent(state, "reviewer", iteration, suffix=suffix)
+                    action = self._review_action(review, testing.status, targets)
+                    if action != "verify":
+                        break
+                    if attempt:
+                        return self._blocked(
+                            state, selected, iteration,
+                            f"Reviewer no pudo confirmar la evidencia del lote: {review.summary}",
+                        )
+                    previous_diff = review.diff
+                    state.add_observation("Reviewer solicitó verificar los registros del lote vigente.")
+
+                if action == "complete":
                     state.set_status("completed")
                     state.set_phase("finalization")
                     state.set_final_result(review.summary)
                     return self._result("completed", state, iteration, selected)
-                if testing.status in {"blocked", "unavailable", "skipped"}:
-                    return self._blocked(
-                        state, selected, iteration,
-                        f"La validación no pudo completarse: {testing.summary}",
-                    )
-                if review.decision in {"blocked", "insufficient_evidence"}:
-                    return self._blocked(state, selected, iteration, review.summary)
+                if action == "block":
+                    reason = review.summary
+                    if testing.status in {"blocked", "unavailable", "skipped"}:
+                        reason = f"La validación no pudo completarse: {testing.summary}"
+                    elif review.decision == "approved":
+                        reason = "Revisión inconsistente: quedan cambios obligatorios pendientes."
+                    elif review.decision == "changes_requested":
+                        reason = f"Revisión sin una corrección de código verificable: {reason}"
+                    return self._blocked(state, selected, iteration, reason)
 
                 feedback = (
                     feedback
@@ -786,120 +911,74 @@ class MainAgent:
             state.record_error(
                 ErrorRecord(str(error), state.current_phase, "project_memory", False)
             )
-            return self._blocked(state, selected, 0, str(error))
+            return self._blocked(state, selected, iteration, str(error))
         except ProjectMemoryError as error:
             self._memory_available = False
             state.record_error(
                 ErrorRecord(str(error), state.current_phase, "project_memory", True)
             )
-            return self._blocked(state, selected, 0, str(error))
+            return self._blocked(state, selected, iteration, str(error))
         except (PermissionError, AgentExecutionError) as error:
             state.record_error(
                 ErrorRecord(str(error), state.current_phase, "main_agent", True)
             )
-            return self._blocked(state, selected, 0, str(error))
+            return self._blocked(state, selected, iteration, str(error))
         except Exception as error:
             state.record_error(
                 ErrorRecord(str(error), state.current_phase, "main_agent", False)
             )
             return self._blocked(
-                state, selected, 0, f"La coordinación no pudo continuar: {error}"
+                state, selected, iteration, f"La coordinación no pudo continuar: {error}"
             )
 
     def _run_policy_preflight(
-        self,
-        state: TaskState,
-        selected: Sequence[str],
-        iteration: int,
-        approve_operation: OperationApprover | None,
-    ) -> OrchestrationResult | None:
-        assert state.approved_plan is not None
+        self, state: TaskState, proposal: ImplementerResult,
+        commands: Sequence[ValidationCommand], approve_operation: OperationApprover | None,
+    ) -> ExecutionAuthorization:
+        """Autoriza una sola propuesta y sus comprobaciones antes de escribir."""
+        assert state.approved_plan and self.policy_preflight and self.implementer and self.tester
         explorer_results = tuple(
             result for result in state.subagent_results if result.subagent_id == "explorer"
         )
         intent = self.operation_provider.provide(
-            state.approved_plan, state, explorer_results, None
+            state.approved_plan, state, explorer_results, proposal
         )
-        if (
-            self.use_propose_only_for_intent
-            and (intent.sensitive_unstructured or not intent.operations)
-        ):
-            assert self.implementer is not None
-            proposal = None
-            for _ in range(self.max_intent_attempts):
-                proposal = self.implementer.run(
-                    state.original_request, state, mode="propose_only"
-                )
-                intent = self.operation_provider.provide(
-                    state.approved_plan, state, explorer_results, proposal
-                )
-                if intent.operations and not intent.sensitive_unstructured:
-                    break
-        state.record_planned_operations(
-            operation.to_dict() for operation in intent.operations
+        expected = StructuredPlannedOperationProvider().provide(
+            state.approved_plan, state, explorer_results, proposal
         )
-        preflight = self.policy_preflight.evaluate(
-            intent, approved_fingerprints=state.policy_approvals
+        if intent.operations != expected.operations or expected.sensitive_unstructured:
+            raise PermissionError("insufficient_structured_intent: propuesta incompleta o distinta.")
+        version = plan_version(state.approved_plan)
+        validations = tuple(command_operation(cmd, version, i) for i, cmd in enumerate(commands))
+        intent = replace(intent, operations=intent.operations + validations)
+        def observed_approval(operation: PlannedOperation) -> bool:
+            with observation_step("operation-approval", kind="guardrail",
+                                  operation=operation.operation_type,
+                                  fingerprint=operation.fingerprint) as step:
+                granted = approve_operation(operation)
+                step["approved"] = granted is True
+                return granted
+
+        return ExecutionAuthorization(
+            state, self._effective_preflight(), intent,
+            observed_approval if approve_operation is not None else None,
+            self._observe_preflight, current_preflight=self._effective_preflight,
         )
-        state.record_policy_preflight(
-            decision.to_dict() for decision in preflight.decisions
+
+    def _effective_preflight(self) -> PolicyPreflight:
+        """Resuelve también cambios de contexto posteriores a la aprobación."""
+        base = self.policy_preflight
+        if base is None or self.implementer is None or self.tester is None:
+            raise PermissionError("Faltan dependencias para autorizar modificaciones.")
+        profile_guards = ()
+        if self.profile.additional_policies and base.context.profile != self.profile:
+            profile_guards = (PolicyPreflight(base.engine, replace(base.context, profile=self.profile)),)
+        writer = self.implementer.policy_context
+        write_guards = (PolicyPreflight(PolicyEngine(), writer),) if writer else ()
+        return base.restrict(
+            write_file=(*profile_guards, *write_guards),
+            run_command=(*profile_guards, self.tester.command_guard()),
         )
-        self._observe_preflight(state, intent, preflight)
-        if preflight.outcome == "insufficient_structured_intent":
-            return self._blocked(
-                state, selected, iteration,
-                json.dumps(
-                    {"status": preflight.outcome,
-                     "missing_information": list(preflight.missing_information),
-                     "recommended_action": preflight.recommended_action},
-                    ensure_ascii=False,
-                ),
-            )
-        if preflight.outcome == "deny":
-            return self._blocked(
-                state, selected, iteration,
-                json.dumps(
-                    {"status": "denied", "decisions": [
-                        decision.to_dict() for decision in preflight.decisions
-                        if decision.outcome == "deny"
-                    ], "recommended_action": "stop"},
-                    ensure_ascii=False,
-                ),
-            )
-        if preflight.outcome == "require_approval":
-            if approve_operation is None:
-                return self._blocked(
-                    state, selected, iteration,
-                    json.dumps(
-                        {"status": "approval_required",
-                         "recommended_action": "request_approval"},
-                        ensure_ascii=False,
-                    ),
-                )
-            by_fingerprint = {item.fingerprint: item for item in intent.operations}
-            for decision in preflight.decisions:
-                if decision.outcome != "require_approval":
-                    continue
-                operation = by_fingerprint[decision.fingerprint]
-                if not approve_operation(operation):
-                    return self._blocked(
-                        state, selected, iteration,
-                        "La operación planificada no fue aprobada.",
-                    )
-                state.record_policy_approval(operation.fingerprint)
-            approved = self.policy_preflight.evaluate(
-                intent, approved_fingerprints=state.policy_approvals
-            )
-            state.record_policy_preflight(
-                decision.to_dict() for decision in approved.decisions
-            )
-            self._observe_preflight(state, intent, approved)
-            if approved.outcome != "allow":
-                return self._blocked(
-                    state, selected, iteration,
-                    "La aprobación no coincide con la operación vigente.",
-                )
-        return None
 
     def _observe_preflight(self, state, intent, preflight) -> None:
         emit_observation(
@@ -910,7 +989,8 @@ class MainAgent:
                 payload={
                     "phase": "policy_preflight",
                     "outcome": preflight.outcome,
-                    "operations": [item.to_dict() for item in intent.operations],
+                    "operations": [{"type": item.operation_type, "fingerprint": item.fingerprint}
+                                   for item in intent.operations],
                     "decisions": [item.to_dict() for item in preflight.decisions],
                     "approval_required": preflight.outcome == "require_approval",
                     "missing_information": preflight.missing_information,
@@ -919,11 +999,13 @@ class MainAgent:
         )
 
     def _assess_evidence(
-        self, request: str, state: TaskState
+        self, request: str, state: TaskState, targets: Sequence[str],
+        changes: Sequence[LocalizedChange],
     ) -> EvidenceAssessment:
         assert self.implementer is not None
         assessment = self.implementer.assess_evidence(
-            request, state, validation_available=self.tester is not None
+            request, state, validation_available=self.tester is not None, proposed_files=targets,
+            proposed_changes=changes,
         )
         state.record_evidence_assessment(assessment)
         emit_observation(
@@ -946,6 +1028,33 @@ class MainAgent:
             ),
         )
         return assessment
+
+    @staticmethod
+    def _review_action(
+        review: ReviewerResult, validation: str, targets: Sequence[str],
+    ) -> Literal["complete", "verify", "replan", "block"]:
+        """Sólo un fallo de validación o una corrección concreta justifican replanificar."""
+        if validation not in {"passed", "failed"} or review.decision == "blocked":
+            return "block"
+        issues = getattr(review, "issues", ())
+        codes = {issue.code for issue in issues}
+        if codes - {"missing_execution_evidence", "code_change", "tests_failed"}:
+            return "block"
+        if codes == {"missing_execution_evidence"}:
+            return "verify" if validation == "passed" else "block"
+        if review.decision == "insufficient_evidence":
+            return "block"
+        if validation == "failed":
+            return "replan"
+        if review.decision == "approved" and not issues and not review.required_changes:
+            return "complete"
+        if review.decision == "changes_requested":
+            if not issues:
+                return "verify"
+            if (codes == {"code_change"} and review.required_changes
+                    and all(set(issue.evidence).intersection(targets) for issue in issues)):
+                return "replan"
+        return "block"
 
     @staticmethod
     def _progress_recommendation(testing: TesterResult) -> ProgressAssessment | None:
@@ -1013,6 +1122,8 @@ class MainAgent:
                 payload={"status": status, "result": state.final_result,
                          "files_modified": state.files_modified,
                          "iterations": iterations, "error_count": len(state.errors),
+                         "agents": list(dict.fromkeys(selected)),
+                         "errors": [error.to_dict() for error in state.errors],
                          "sources": [source.reference for source in state.sources]},
                 latency_ms=(perf_counter() - self._task_started) * 1000,
                 estimated_cost=None,
@@ -1022,7 +1133,9 @@ class MainAgent:
             status, state, final, iterations, tuple(dict.fromkeys(selected))
         )
 
-    def _record_agent(self, state: TaskState, name: str, iteration: int) -> None:
+    def _record_agent(
+        self, state: TaskState, name: str, iteration: int, *, suffix: str = "",
+    ) -> None:
         result = next(
             (item for item in reversed(state.subagent_results)
              if item.subagent_id == name), None
@@ -1032,7 +1145,7 @@ class MainAgent:
         emit_observation(
             self.observability,
             ObservabilityEvent(
-                "agent", name, event_id=f"{state.task_id}:{name}:{iteration}",
+                "agent", name, event_id=f"{state.task_id}:{name}:{iteration}{suffix}",
                 parent_event_id=f"task:{state.task_id}", task_id=state.task_id,
                 agent=name,
                 payload={"phase": state.current_phase, "iteration": iteration,

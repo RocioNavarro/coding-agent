@@ -162,6 +162,8 @@ class PolicyEngine:
         permission = {
             "read_file": config.permissions.read,
             "list_files": config.permissions.read,
+            "find_files": config.permissions.read,
+            "search_text": config.permissions.read,
             "write_file": config.permissions.write,
             "run_command": config.permissions.run_commands,
             "web_search": config.permissions.web_search and config.web_search.enabled,

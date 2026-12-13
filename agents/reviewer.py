@@ -7,11 +7,15 @@ import subprocess
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, Mapping, Sequence
+from typing import Literal, Mapping, Sequence, get_args
 
 from agents.base import AgentContext, AgentExecutionError, AgentInput, BaseAgent
+from agents.tester import TesterResult, ValidationCommand
+from core.planned_operations import ExecutionAuthorization
 from core.llm_client import LLMClient
+from core.models import Message
 from core.task_state import SourceReference, SubagentResult, TaskState
+from security.process_environment import local_process_env
 from tools.registry import ToolRegistry
 
 
@@ -33,10 +37,18 @@ REVIEWER_SYSTEM_PROMPT = """Sos Reviewer, un revisor técnico independiente del 
 Evaluá sólo el pedido, plan, arquitectura, convenciones, diff, alcance, fuentes y
 validaciones provistos. No agregues reglas propias de un ecosistema. Identificá
 cambios innecesarios, riesgos, regresiones y evidencia faltante. No modifiques
-archivos ni solicites tools. Respondé únicamente JSON con decision (approved,
-changes_requested, blocked o insufficient_evidence), summary, issues (lista de
-objetos code, message, severity, evidence), severity, required_changes,
-optional_suggestions y confidence."""
+archivos ni solicites tools. No apruebes sólo porque pasaron las validaciones.
+En el registro del lote, vinculá operaciones, preflight, aprobaciones individuales y
+efectos por fingerprint y versión del plan. Aprobar el plan no autoriza operaciones.
+policy_preflight refleja el resultado final. approval_required=false puede indicar
+que ya se aprobó. Sólo policy_approvals acredita las aprobaciones individuales.
+agent_configuration es un origen válido cuando el registro verifica el comando
+contra la configuración efectiva y las políticas. No exijas además documentación
+en el repositorio. Una ejecución exitosa por sí sola no demuestra autorización."""
+
+
+class ReviewFormatError(AgentExecutionError):
+    """Error reparable del contrato JSON sin incluir la respuesta del modelo."""
 
 
 @dataclass(frozen=True)
@@ -77,8 +89,10 @@ class GitDiffProvider(DiffProvider):
             return DiffSnapshot("", ())
         try:
             completed = subprocess.run(
-                ["git", "diff", "--no-ext-diff", "--no-color", "--", *modified_files],
+                ["git", "--literal-pathspecs", "-c", "core.fsmonitor=false", "diff",
+                 "--no-ext-diff", "--no-textconv", "--no-color", "--", *modified_files],
                 cwd=self._root,
+                env=local_process_env(),
                 shell=False,
                 capture_output=True,
                 text=True,
@@ -130,6 +144,22 @@ class ReviewerResult:
 class ReviewerAgent(BaseAgent):
     """Revisa el resultado completo sin modificar archivos ni ejecutar validaciones."""
 
+    _OUTPUT_INSTRUCTION = f"""Respondé sólo con un objeto JSON, sin Markdown ni tools.
+Estas siete claves son obligatorias. Usá los valores literales sin traducir.
+- decision: texto, uno de {", ".join(get_args(ReviewDecision))}.
+- summary: texto no vacío con la conclusión de la revisión.
+- severity: texto, uno de {", ".join(SEVERITY_ORDER)}.
+- issues: lista de objetos. Cada uno requiere code y message (textos no vacíos),
+  severity (mismos valores que arriba) y evidence (lista no vacía de textos no vacíos).
+- required_changes: lista de textos no vacíos.
+- optional_suggestions: lista de textos no vacíos.
+- confidence: número entre 0 y 1 inclusive.
+Usá [] para las listas sin elementos a nivel superior. No inventes evidencia.
+Para pedir comprobantes del lote usá issues[].code=missing_execution_evidence.
+Ante una infracción de seguridad usá security_violation y decision=blocked.
+Para modificar código usá code_change, citá la ruta afectada en evidence e indicá
+la corrección concreta en required_changes. No pidas editar para aportar registros."""
+
     def __init__(
         self,
         *,
@@ -155,10 +185,17 @@ class ReviewerAgent(BaseAgent):
         task_state: TaskState,
         context: AgentContext | None = None,
         available_tools: ToolRegistry | None = None,
+        *,
+        authorization: ExecutionAuthorization | None = None,
+        commands: Sequence[ValidationCommand] = (),
+        testing: TesterResult | None = None,
+        previous_diff: DiffSnapshot | None = None,
     ) -> ReviewerResult:
         with self._error_guard(task_state, action="revisar"):
             modified = task_state.files_modified
             diff = self.diff_provider.get_diff(modified)
+            if previous_diff is not None and diff != previous_diff:
+                raise AgentExecutionError("El diff cambió durante la recuperación de evidencia.")
             prerequisite = self._prerequisite_issue(task_state, diff)
             if prerequisite is not None:
                 return self._finish_without_llm(
@@ -166,12 +203,16 @@ class ReviewerAgent(BaseAgent):
                 )
 
             deterministic = self._deterministic_issues(task_state, diff)
-            response = self.llm_client.complete(
-                self._build_review_context(instruction, task_state, context, diff), ()
-            )
-            if response.tool_calls:
-                raise AgentExecutionError("Reviewer no puede solicitar tools.")
-            parsed = self._parse_response(response.text)
+            evidence = None
+            if task_state.inspect_changes or task_state.planned_operations or authorization:
+                if authorization is None or testing is None:
+                    raise AgentExecutionError("Reviewer requiere registros vigentes de autorización y Tester.")
+                evidence = authorization.review_evidence(task_state, commands, testing)
+            messages = self._build_review_context(instruction, task_state, context, diff, evidence)
+            parsed = self._request_review(messages)
+            if authorization is not None and testing is not None:
+                if evidence != authorization.review_evidence(task_state, commands, testing):
+                    raise AgentExecutionError("Cambió la evidencia durante la revisión.")
             issues = tuple((*deterministic, *parsed["issues"]))
             decision = self._enforce_decision(parsed["decision"], issues, task_state)
             required = tuple(
@@ -319,7 +360,8 @@ class ReviewerAgent(BaseAgent):
         state: TaskState,
         context: AgentContext | None,
         diff: DiffSnapshot,
-    ) -> list:
+        evidence: dict | None,
+    ) -> list[Message]:
         agent_summaries = [
             {
                 "agent": result.subagent_id,
@@ -332,11 +374,11 @@ class ReviewerAgent(BaseAgent):
             }
             for result in state.subagent_results
         ]
-        checks = [
-            call.to_dict()
-            for call in state.tool_calls
-            if call.tool_name == "validation_command"
-        ]
+        if evidence is not None:
+            execution = f"Registro del lote: {json.dumps(evidence, ensure_ascii=False)}"
+        else:
+            checks = [call.to_dict() for call in state.tool_calls if call.tool_name == "validation_command"]
+            execution = f"Checks ejecutados: {json.dumps(checks, ensure_ascii=False)}"
         selected = context or AgentContext()
         facts = (
             f"Pedido original: {state.original_request}",
@@ -346,7 +388,7 @@ class ReviewerAgent(BaseAgent):
             f"Diff: {diff.patch}",
             f"Resultados de subagentes: {json.dumps(agent_summaries, ensure_ascii=False)}",
             f"Fuentes: {json.dumps([source.to_dict() for source in state.sources], ensure_ascii=False)}",
-            f"Checks ejecutados: {json.dumps(checks, ensure_ascii=False)}",
+            execution,
         )
         return self.build_context(
             AgentInput(
@@ -364,26 +406,49 @@ class ReviewerAgent(BaseAgent):
             )
         )
 
+    def _request_review(self, messages: list[Message]) -> dict[str, object]:
+        """Reutiliza la revisión original sin volver a leer Git ni ejecutar herramientas."""
+        for attempt in range(self._MAX_OUTPUT_ATTEMPTS):
+            response = self.llm_client.complete(messages, ())
+            if response.tool_calls:
+                raise AgentExecutionError("Reviewer no puede solicitar tools.")
+            try:
+                return self._parse_response(response.text)
+            except ReviewFormatError as error:
+                if attempt + 1 == self._MAX_OUTPUT_ATTEMPTS:
+                    raise ReviewFormatError(f"Reviewer agotó la reparación. {error}") from error
+                messages = [*messages, Message(
+                    "user", f"Formato inválido: {error} Devolvé el objeto JSON completo "
+                    "según el contrato de Reviewer, usando únicamente la evidencia original."
+                )]
+        raise AgentExecutionError("Se agotaron los intentos de revisión.")
+
     @staticmethod
     def _parse_response(text: str) -> dict[str, object]:
         try:
             payload = json.loads(text)
         except (json.JSONDecodeError, TypeError) as error:
-            raise AgentExecutionError("Reviewer devolvió JSON inválido.") from error
+            raise ReviewFormatError("Reviewer devolvió JSON inválido.") from error
         if not isinstance(payload, dict):
-            raise AgentExecutionError("La respuesta de Reviewer debe ser un objeto.")
+            raise ReviewFormatError("La respuesta de Reviewer debe ser un objeto.")
         decision = payload.get("decision")
         severity = payload.get("severity")
         confidence = payload.get("confidence")
-        if decision not in {"approved", "changes_requested", "blocked", "insufficient_evidence"}:
-            raise AgentExecutionError("decision de Reviewer inválida.")
-        if severity not in SEVERITY_ORDER:
-            raise AgentExecutionError("severity de Reviewer inválida.")
+        if "decision" not in payload:
+            raise ReviewFormatError("Falta el campo obligatorio 'decision' de Reviewer.")
+        if not isinstance(decision, str):
+            raise ReviewFormatError("El campo 'decision' de Reviewer debe ser texto.")
+        if decision not in get_args(ReviewDecision):
+            raise ReviewFormatError(
+                "Valor no permitido para 'decision'. Opciones: " + ", ".join(get_args(ReviewDecision))
+            )
+        if not isinstance(severity, str) or severity not in SEVERITY_ORDER:
+            raise ReviewFormatError("severity de Reviewer inválida.")
         if not isinstance(confidence, (int, float)) or isinstance(confidence, bool) or not 0 <= confidence <= 1:
-            raise AgentExecutionError("confidence de Reviewer inválida.")
+            raise ReviewFormatError("confidence de Reviewer inválida.")
         summary = payload.get("summary")
         if not isinstance(summary, str) or not summary.strip():
-            raise AgentExecutionError("summary de Reviewer no puede estar vacío.")
+            raise ReviewFormatError("summary de Reviewer no puede estar vacío.")
         issues = ReviewerAgent._parse_issues(payload.get("issues"))
         required = ReviewerAgent._text_list(payload, "required_changes")
         optional = ReviewerAgent._text_list(payload, "optional_suggestions")
@@ -400,17 +465,25 @@ class ReviewerAgent(BaseAgent):
     @staticmethod
     def _parse_issues(value: object) -> tuple[ReviewIssue, ...]:
         if not isinstance(value, list):
-            raise AgentExecutionError("issues debe ser una lista.")
-        try:
-            return tuple(
-                ReviewIssue(
-                    item["code"], item["message"], item["severity"],
-                    tuple(item["evidence"]),
-                )
-                for item in value
-            )
-        except (KeyError, TypeError, ValueError) as error:
-            raise AgentExecutionError(f"Issue de Reviewer inválido: {error}") from error
+            raise ReviewFormatError("issues debe ser una lista.")
+        issues = []
+        for index, item in enumerate(value):
+            location = f"issues[{index}]"
+            if not isinstance(item, dict):
+                raise ReviewFormatError(f"{location} debe ser un objeto.")
+            for name in ("code", "message"):
+                if not isinstance(item.get(name), str) or not item[name].strip():
+                    raise ReviewFormatError(f"{location}.{name} debe ser texto no vacío.")
+            severity = item.get("severity")
+            if not isinstance(severity, str) or severity not in SEVERITY_ORDER:
+                raise ReviewFormatError(f"{location}.severity inválida.")
+            evidence = item.get("evidence")
+            if not isinstance(evidence, list) or not evidence or not all(
+                isinstance(entry, str) and entry.strip() for entry in evidence
+            ):
+                raise ReviewFormatError(f"{location}.evidence requiere una lista no vacía de textos.")
+            issues.append(ReviewIssue(item["code"], item["message"], severity, tuple(evidence)))
+        return tuple(issues)
 
     @staticmethod
     def _text_list(payload: Mapping[str, object], name: str) -> tuple[str, ...]:
@@ -418,7 +491,7 @@ class ReviewerAgent(BaseAgent):
         if not isinstance(value, list) or not all(
             isinstance(item, str) and item.strip() for item in value
         ):
-            raise AgentExecutionError(f"{name} debe ser una lista de textos.")
+            raise ReviewFormatError(f"{name} debe ser una lista de textos.")
         return tuple(item.strip() for item in value)
 
     @staticmethod
@@ -428,6 +501,10 @@ class ReviewerAgent(BaseAgent):
         state: TaskState,
     ) -> ReviewDecision:
         codes = {issue.code for issue in issues}
+        if proposed == "blocked" or "security_violation" in codes:
+            return "blocked"
+        if proposed == "insufficient_evidence":
+            return "insufficient_evidence"
         if "validation_incomplete" in codes:
             latest = next(
                 result for result in reversed(state.subagent_results)

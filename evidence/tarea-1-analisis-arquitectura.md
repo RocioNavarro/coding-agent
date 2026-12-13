@@ -1,5 +1,7 @@
 # Evidencia — Tarea 1: análisis de arquitectura de PrintScript
 
+> Registro histórico de julio de 2026. Las métricas y el modelo corresponden a esa etapa. Ver [validación final](validacion-final.md) y [traza de diciembre](entregable-7-langfuse.md).
+
 **Fecha:** 2026-07-20
 **Comando:** composición de `MainAgent` (Explorer + Researcher) desde `agent.config.yaml`, vía `run_agent.py`
 **Modelo:** `gpt-5-nano` (OpenAI Responses API, real, no simulado)

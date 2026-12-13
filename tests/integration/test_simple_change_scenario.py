@@ -9,7 +9,7 @@ from tests.integration.fakes import (
     ScriptedPlanner, ScriptedReviewer, StaticTaskAnalyzer,
 )
 from tests.integration.scenario_support import (
-    StructuredCommandExplorer, explorer_for, implementer_for, preflight_for,
+    explorer_for, implementer_for, preflight_for,
     build_tester, researcher_for,
 )
 
@@ -25,12 +25,8 @@ def test_simple_change_runs_complete_guarded_pipeline(
     rag = FakeRAG((EvidenceFragment(
         "rag", "docs://localized-contract", "Localized value contract.", 0.95
     ),), observability=observed)
-    explorer = StructuredCommandExplorer(
-        explorer_for(
-            simple_change_repository.root, ("src/value.py",),
-            observability=observed,
-        ),
-        command,
+    explorer = explorer_for(
+        simple_change_repository.root, ("src/value.py",), observability=observed,
     )
     implementer = implementer_for(
         simple_change_repository.root,

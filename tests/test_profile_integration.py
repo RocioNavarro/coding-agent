@@ -11,6 +11,7 @@ from agents.tester import (
     CommandOutcome, StaticCommandProvider, TesterAgent as AgentTester, ValidationCommand,
     ValidationExecutor,
 )
+from tests.integration.scenario_support import validate_with_preflight
 from core.models import LLMResponse, LLMUsage, Message
 from core.profiles import ProjectProfile
 from core.task_state import TaskState
@@ -153,7 +154,7 @@ def test_tester_considers_profile_command_and_passes_it_through_policy(
         executor=executor, profile=profile, policy_engine=policy,
     )
 
-    result = tester.run("Validar", state)
+    result = validate_with_preflight(tester, "Validar", state)
 
     assert result.records[0].origin == "project_profile"
     assert policy.commands == ["safe-test"]
@@ -176,7 +177,7 @@ def test_tester_prefers_discovered_command_on_contradiction(tmp_path: Path) -> N
         profile=profile,
     )
 
-    tester.run("Validar", state)
+    validate_with_preflight(tester, "Validar", state)
 
     assert executor.calls == ["repository-test"]
     assert any("desplazado" in warning for warning in state.warnings)

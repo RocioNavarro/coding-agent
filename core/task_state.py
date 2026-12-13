@@ -5,10 +5,15 @@ from __future__ import annotations
 import json
 from copy import deepcopy
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Literal, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Mapping, Sequence
 from uuid import uuid4
 
+from core.impact import ImpactScope, VerifiedImpact
 from core.models import EvidenceAssessment, ToolCall
+
+
+if TYPE_CHECKING:
+    from core.research_ports import EvidenceFragment
 
 
 SourceOrigin = Literal["repository", "project_memory", "rag", "web", "inference"]
@@ -285,10 +290,17 @@ class TaskState:
     approved_plan: str | None = None
     final_result: str | None = None
     _subagent_results: list[SubagentResult] = field(default_factory=list, repr=False)
+    # Evidencia local efímera. Una tarea restaurada debe volver a inspeccionar los archivos.
+    inspect_changes: bool = field(default=False, init=False, repr=False, compare=False)
+    research_fragments: tuple[EvidenceFragment, ...] = field(default=(), init=False, repr=False, compare=False)
+    impact_scopes: tuple[ImpactScope, ...] = field(default=(), init=False, repr=False, compare=False)
+    verified_impacts: tuple[VerifiedImpact, ...] = field(default=(), init=False, repr=False, compare=False)
     _sources: list[SourceReference] = field(default_factory=list, repr=False)
     _repository_findings: list[str] = field(default_factory=list, repr=False)
     _files_read: list[str] = field(default_factory=list, repr=False)
     _files_modified: list[str] = field(default_factory=list, repr=False)
+    _authorization_epoch: int = field(default=0, init=False, repr=False, compare=False)
+    _detected_commands: list[tuple[str, str]] = field(default_factory=list, repr=False)
     _commands_executed: list[str] = field(default_factory=list, repr=False)
     _tool_calls: list[ToolExecutionRecord] = field(default_factory=list, repr=False)
     _errors: list[ErrorRecord] = field(default_factory=list, repr=False)
@@ -387,8 +399,30 @@ class TaskState:
     def set_phase(self, phase: str) -> None:
         self.current_phase = _required_text(phase, "current_phase")
 
+    @property
+    def detected_commands(self) -> tuple[tuple[str, str], ...]:
+        return tuple(self._detected_commands)
+
+    def record_detected_command(self, command: str, evidence: str) -> None:
+        pair = (_required_text(command, "command"), _required_text(evidence, "evidence"))
+        if pair not in self._detected_commands:
+            self._detected_commands.append(pair)
+        self.add_observation(f"Comando detectado: {command}; evidencia: {evidence}.")
+
+    @property
+    def authorization_epoch(self) -> int:
+        return self._authorization_epoch
+
+    def invalidate_authorizations(self) -> None:
+        """Cada lote nuevo revoca incluso aprobaciones de un plan idéntico."""
+        self._authorization_epoch += 1
+        self._policy_approvals.clear()
+        self._policy_preflight.clear()
+        self._planned_operations.clear()
+
     def propose_plan(self, plan: str) -> None:
         self.proposed_plan = _required_text(plan, "proposed_plan")
+        self.approved_plan = None
         self._invalidate_evidence_assessment()
 
     def approve_plan(self, plan: str | None = None) -> None:
@@ -409,6 +443,7 @@ class TaskState:
         self._evidence_assessment_plan = self.approved_plan
 
     def record_planned_operations(self, operations: Sequence[Mapping[str, Any]]) -> None:
+        self.invalidate_authorizations()
         self._planned_operations = [
             _require_mapping(item, "planned_operation") for item in operations
         ]
@@ -422,6 +457,8 @@ class TaskState:
         self._append_unique(self._policy_approvals, fingerprint, "fingerprint")
 
     def _invalidate_evidence_assessment(self) -> None:
+        self.invalidate_authorizations()
+        self.verified_impacts = ()
         self._evidence_assessment = None
         self._evidence_assessment_plan = None
 
@@ -492,6 +529,7 @@ class TaskState:
             "repository_findings": list(self._repository_findings),
             "files_read": list(self._files_read),
             "files_modified": list(self._files_modified),
+            "detected_commands": [list(pair) for pair in self.detected_commands],
             "commands_executed": list(self._commands_executed),
             "tool_calls": [item.to_dict() for item in self._tool_calls],
             "errors": [item.to_dict() for item in self._errors],
@@ -547,6 +585,9 @@ class TaskState:
         state._files_modified.extend(
             cls._required_text_list(values, "files_modified")
         )
+        for command, evidence in values.get("detected_commands", []):
+            state._detected_commands.append((_required_text(command, "command"),
+                                             _required_text(evidence, "evidence")))
         state._commands_executed.extend(
             cls._required_text_list(values, "commands_executed")
         )

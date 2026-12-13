@@ -2,6 +2,9 @@
 
 from dataclasses import dataclass
 from types import SimpleNamespace
+from pathlib import Path
+from agents.tester import ValidationCommand
+from agents.reviewer import ReviewIssue
 
 from agents.orchestrator import (
     DeterministicAnalysisPlanGenerator, MainAgent, TaskAnalysis, TextResultPresenter,
@@ -12,7 +15,7 @@ from core.task_state import SourceReference, SubagentResult, TaskState
 from core.observability import ObservabilityEvent
 from core.progress import ProgressAssessment
 from core.planned_operations import (
-    PlannedOperation, PlannedOperationResult, PolicyPreflight,
+    StructuredPlannedOperationProvider, PlannedOperationResult, PolicyPreflight,
 )
 from core.settings import AgentSettings
 from security.policy_engine import AgentToolPermissions, PolicyContext, PolicyEngine
@@ -110,13 +113,14 @@ class FakeImplementationResult:
 
 
 class FakeImplementer:
+    policy_context = None
     def __init__(self, evidence_status: str = "sufficient") -> None:
         self.calls = 0
         self.assessment_calls = 0
         self.evidence_status = evidence_status
 
     def assess_evidence(
-        self, instruction: str, state: TaskState, *, validation_available: bool
+        self, instruction: str, state: TaskState, *, validation_available: bool, proposed_files, proposed_changes
     ) -> EvidenceAssessment:
         self.assessment_calls += 1
         if self.evidence_status == "sufficient":
@@ -132,6 +136,11 @@ class FakeImplementer:
         )
 
     def run(self, instruction: str, state: TaskState, *args, **kwargs) -> FakeImplementationResult:
+        if kwargs.get("mode") == "propose_only":
+            return SimpleNamespace(changes=(SimpleNamespace(
+                path="src/app.txt", old_text="old", new_text="changed",
+                explanation="localized", sha256="a" * 64,
+            ),))
         self.calls += 1
         state.record_file_modified("src/app.txt")
         state.add_subagent_result(
@@ -151,6 +160,15 @@ class FakeTesterResult:
 
 
 class FakeTester:
+    def prepare_commands(self, state, files):
+        return (ValidationCommand("project-check", "configuration", "fixture"),)
+
+    def verify_selection(self, state, files, commands):
+        assert commands == self.prepare_commands(state, files)
+
+    def command_guard(self):
+        return self.guard
+
     def __init__(
         self,
         statuses: tuple[str, ...] = ("passed",),
@@ -175,6 +193,7 @@ class FakeReviewResult:
     decision: str
     summary: str
     required_changes: tuple[str, ...]
+    issues: tuple[ReviewIssue, ...]
 
 
 class FakeReviewer:
@@ -190,7 +209,8 @@ class FakeReviewer:
         state.add_subagent_result(
             SubagentResult("reviewer", instruction, decision, summary=summary)
         )
-        return FakeReviewResult(decision, summary, required)
+        issues = (ReviewIssue("code_change", required[0], "medium", ("src/app.txt",)),) if required else ()
+        return FakeReviewResult(decision, summary, required, issues)
 
 
 def build_agent(
@@ -218,6 +238,11 @@ def build_agent(
         max_iterations=max_iterations,
         review_analysis_tasks=review_analysis_tasks,
     )
+    agent.policy_preflight = PolicyPreflight(
+        PolicyEngine(), PolicyContext("main", Path.cwd(),
+                                      settings=AgentSettings(supervision_enabled=False))
+    )
+    selected_tester.guard = agent.policy_preflight
     return agent, planner, implementer, selected_tester, selected_reviewer
 
 
@@ -242,6 +267,8 @@ def attach_preflight(
             settings=AgentSettings(supervision_enabled=False),
         ),
     )
+
+    agent.tester.guard = agent.policy_preflight
 
 
 def test_analysis_without_changes_selects_only_needed_agents() -> None:
@@ -484,16 +511,8 @@ def test_propose_only_can_supply_missing_structured_intent_once(tmp_path) -> Non
                 return PlannedOperationResult(
                     missing_information=("Falta propuesta estructurada.",)
                 )
-            return PlannedOperationResult(
-                (
-                    PlannedOperation(
-                        "proposal-1", "modify_file", "implementer_propose_only",
-                        "src/app.txt", {"path": "src/app.txt", "new_text": "changed"},
-                        "plan-version",
-                    ),
-                ),
-                confidence=1.0,
-                provenance=("implementer_propose_only",),
+            return StructuredPlannedOperationProvider().provide(
+                approved_plan, state, explorer_results, proposal
             )
 
     class ProposalImplementer(FakeImplementer):
@@ -507,7 +526,7 @@ def test_propose_only_can_supply_missing_structured_intent_once(tmp_path) -> Non
             if mode == "propose_only":
                 return SimpleNamespace(changes=(SimpleNamespace(
                     path="src/app.txt", old_text="old", new_text="changed",
-                    explanation="localized",
+                    explanation="localized", sha256="b" * 64,
                 ),))
             return super().run(instruction, state, *args, **kwargs)
 
@@ -515,8 +534,6 @@ def test_propose_only_can_supply_missing_structured_intent_once(tmp_path) -> Non
     implementer = ProposalImplementer()
     agent.implementer = implementer
     agent.operation_provider = ProposalAwareProvider()
-    agent.use_propose_only_for_intent = True
-    agent.max_intent_attempts = 1
     attach_preflight(agent, tmp_path)
 
     result = agent.run("Modificar con propuesta", approve)

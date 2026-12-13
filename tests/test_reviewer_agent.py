@@ -4,7 +4,9 @@ import json
 from collections.abc import Sequence
 from typing import Any
 
-from agents.reviewer import DiffProvider, DiffSnapshot, ReviewerAgent
+import pytest
+
+from agents.reviewer import DiffProvider, DiffSnapshot, ReviewerAgent, ReviewFormatError
 from core.models import LLMResponse, LLMUsage, Message
 from core.task_state import (
     SourceReference,
@@ -258,3 +260,57 @@ def test_preserves_llm_correction_request_when_supported_by_diff() -> None:
     assert result.severity == "medium"
     assert result.required_changes == ("Cubrir la condición faltante.",)
     assert result.issues[0].code == "requirement_gap"
+
+
+@pytest.mark.parametrize("decision", ["approved", "changes_requested", "blocked", "insufficient_evidence"])
+def test_review_contract_accepts_each_decision_without_retry(decision):
+    llm = FakeReviewerLLM(decision=decision)
+    reviewer = ReviewerAgent(llm_client=llm, diff_provider=FakeDiffProvider(snapshot("service.py")))
+    result = reviewer.run("Revisar", ready_state("service.py"))
+    assert result.decision == decision
+    assert len(llm.calls) == 1
+    messages, tools = llm.calls[0]
+    prompt = messages[0].content
+    assert tools == ()
+    assert all(field in prompt for field in llm.payload)
+    assert all(item in prompt for item in (decision, "code", "message", "evidence", "critical"))
+    assert "files_relevant" not in prompt and "tool calling" not in prompt
+
+
+@pytest.mark.parametrize(("patch", "diagnostic"), [
+    ({"decision": "marca-privada"}, "Valor no permitido para 'decision'"),
+    ({"decision": []}, "'decision' de Reviewer debe ser texto"),
+    ({"severity": {}}, "severity"),
+    ({"confidence": True}, "confidence"),
+    ({"required_changes": [" "]}, "required_changes"),
+    ({"optional_suggestions": None}, "optional_suggestions"),
+    ({"issues": ["marca-privada"]}, "issues[0]"),
+    ({"issues": [{"code": 1}]}, "issues[0].code"),
+    ({"issues": [{"code": "x", "message": "x", "severity": "low",
+                  "evidence": "marca-privada"}]}, "issues[0].evidence"),
+])
+def test_invalid_review_is_diagnosed_without_echoing_response(patch, diagnostic):
+    llm = FakeReviewerLLM()
+    llm.payload.update(patch)
+    provider = FakeDiffProvider(snapshot("service.py"))
+    state = ready_state("service.py")
+    with pytest.raises(ReviewFormatError) as error:
+        ReviewerAgent(llm_client=llm, diff_provider=provider).run("Revisar", state)
+    assert len(llm.calls) == 2 and provider.calls == [("service.py",)]
+    repair = llm.calls[1][0][-1].content
+    assert diagnostic in repair and diagnostic in str(error.value)
+    assert "marca-privada" not in repair + str(error.value) + str(state.errors)
+    assert state.errors[-1].component == "reviewer"
+    assert all(item.subagent_id != "reviewer" for item in state.subagent_results)
+
+
+def test_repaired_review_cannot_override_failed_checks():
+    from tests.integration.fakes import ScriptedLLM
+
+    llm = ScriptedLLM(("not JSON", FakeReviewerLLM().payload))
+    provider = FakeDiffProvider(snapshot("service.py"))
+    reviewer = ReviewerAgent(llm_client=llm, diff_provider=provider)
+    result = reviewer.run("Revisar", ready_state("service.py", tester_status="failed"))
+    assert result.decision == "changes_requested"
+    assert {issue.code for issue in result.issues} == {"tests_failed"}
+    assert len(provider.calls) == 1 and len(llm.prompts) == 2

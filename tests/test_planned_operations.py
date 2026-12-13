@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from core.planned_operations import (
-    PlannedOperation,
+    command_operation, PlannedOperation,
     PlannedOperationResult,
     PolicyPreflight,
     StructuredPlannedOperationProvider,
@@ -57,14 +57,14 @@ def test_fingerprint_changes_with_parameters_plan_or_source() -> None:
 
 def test_provider_uses_only_structured_files_commands_and_proposal() -> None:
     state = TaskState.create("change", task_id="provider")
-    state.add_observation("Structured command: project-check")
+    state.add_observation("Structured command: untrusted")
     explorer = SubagentResult(
         "explorer", "inspect", "completed", files_relevant=("src/value.py",)
     )
     proposal = SimpleNamespace(
         changes=(SimpleNamespace(
             path="src/value.py", old_text="before", new_text="after",
-            explanation="localized replacement",
+            explanation="localized replacement", sha256="a" * 64,
         ),)
     )
 
@@ -72,6 +72,9 @@ def test_provider_uses_only_structured_files_commands_and_proposal() -> None:
         "Free-form plan remains opaque", state, (explorer,), proposal
     )
 
+    assert len(result.operations) == 1
+    command = SimpleNamespace(command="project-check", origin="configuration", evidence="config")
+    result = PlannedOperationResult((*result.operations, command_operation(command, "v1", 0)))
     assert [item.operation_type for item in result.operations] == [
         "modify_file", "run_command"
     ]
@@ -187,3 +190,27 @@ def test_fake_provider_is_injectable() -> None:
             return expected
 
     assert FakeProvider().provide("plan", TaskState.create("x"), ()) is expected
+
+
+def test_relevance_does_not_authorize_writes_or_invent_commands() -> None:
+    state = TaskState.create("Investigar")
+    state.add_observation("Structured command: untrusted")
+    explorer = SubagentResult(
+        "explorer", "inspect", "completed", files_relevant=("README.md", "src/file.py")
+    )
+    result = StructuredPlannedOperationProvider().provide("Plan", state, (explorer,))
+    assert not result.operations
+    assert result.missing_information
+
+
+def test_two_changes_in_one_file_keep_distinct_fingerprints() -> None:
+    state = TaskState.create("Cambiar dos líneas")
+    explorer = SubagentResult("explorer", "inspect", "completed", files_relevant=("a.py",))
+    changes = tuple(SimpleNamespace(
+        path="a.py", old_text=old, new_text=new, explanation="change", sha256="b" * 64,
+    ) for old, new in (("one", "uno"), ("two", "dos")))
+    result = StructuredPlannedOperationProvider().provide(
+        "Plan", state, (explorer,), SimpleNamespace(changes=changes)
+    )
+    assert [op.parameters["old_text"] for op in result.operations] == ["one", "two"]
+    assert len({op.fingerprint for op in result.operations}) == 2

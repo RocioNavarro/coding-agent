@@ -1,6 +1,7 @@
 """Tests de Implementer sobre proyectos temporales de tecnologías diferentes."""
 
 import json
+from dataclasses import replace
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -13,7 +14,13 @@ from agents.implementer import (
     ImplementerBlockedError,
     ScopedWritePolicy,
 )
+from core.impact import inspect_scopes
+from core.research_ports import EvidenceFragment
 from core.models import EvidenceAssessment, LLMResponse, LLMUsage, Message
+from core.planned_operations import (
+    ExecutionAuthorization, PolicyPreflight, StructuredPlannedOperationProvider,
+)
+from security.policy_engine import PolicyContext, PolicyEngine
 from core.task_state import SourceReference, SubagentResult, TaskState
 
 
@@ -165,7 +172,18 @@ def test_applies_allowed_localized_change_in_javascript_project(
         llm_client=llm, write_policy=ScopedWritePolicy(javascript_project)
     )
 
-    result = agent.run("Cambiar el saludo", state, mode="apply_changes")
+    proposal = agent.run("Cambiar el saludo", state)
+    intent = StructuredPlannedOperationProvider().provide(
+        state.approved_plan, state, state.subagent_results, proposal
+    )
+    authorization = ExecutionAuthorization(
+        state, PolicyPreflight(PolicyEngine(), PolicyContext("main", javascript_project)),
+        intent, lambda _: True,
+    )
+    result = agent.run("Cambiar el saludo", state, mode="apply_changes",
+                       proposal=proposal, authorization=authorization)
+    assert llm.calls == 1
+    assert result.changes == proposal.changes
 
     assert result.files_modified == ("index.js",)
     assert state.files_modified == ("index.js",)
@@ -276,7 +294,13 @@ def test_evidence_gate_is_sufficient_for_supported_existing_target(
         write_policy=ScopedWritePolicy(python_project),
     )
 
-    assessment = agent.assess_evidence("Cambiar", state, validation_available=True)
+    state.impact_scopes = tuple(inspect_scopes(
+        "app.py", {"app.py": (python_project / "app.py").read_bytes()}, ()
+    ))
+    proposal = agent.run("Cambiar", state)
+    assessment = agent.assess_evidence(
+        "Cambiar", state, validation_available=True, proposed_changes=proposal.changes
+    )
 
     assert assessment.status == "sufficient"
 
@@ -364,7 +388,141 @@ def test_rejects_change_outside_explorer_relevant_files(
     )
 
     with pytest.raises(AgentExecutionError, match="fuera del alcance"):
-        agent.run("Cambiar saludo", state, mode="apply_changes")
+        agent.run("Cambiar saludo", state, mode="propose_only")
 
     assert state.files_modified == ()
     assert (python_project / "other.py").read_text(encoding="utf-8") == "UNCHANGED = True\n"
+
+
+@pytest.mark.parametrize("variation", ["replacement", "plan", "repeat_plan", "evidence", "no_grant"])
+def test_apply_rejects_unauthorized_or_stale_proposal(python_project: Path, variation: str) -> None:
+    path = python_project / "app.py"
+    original = path.read_bytes()
+    llm = FakeImplementerLLM(
+        path="app.py", old_text='GREETING = "hello"', new_text='GREETING = "hola"'
+    )
+    state = ready_state("app.py")
+    agent = ImplementerAgent(llm_client=llm, write_policy=ScopedWritePolicy(python_project))
+    proposal = agent.run("Cambiar saludo", state)
+    intent = StructuredPlannedOperationProvider().provide(
+        state.approved_plan, state, state.subagent_results, proposal
+    )
+    grant = ExecutionAuthorization(
+        state, PolicyPreflight(PolicyEngine(), PolicyContext("main", python_project)),
+        intent, lambda _: True,
+    )
+    assert state.policy_approvals == (intent.operations[0].fingerprint,)
+    if variation == "replacement":
+        modified = replace(proposal.changes[0], new_text='GREETING = "otros"')
+        proposal = replace(proposal, changes=(modified,))
+    elif variation in {"plan", "repeat_plan"}:
+        assessment = state.evidence_assessment
+        state.propose_plan(state.approved_plan if variation == "repeat_plan" else "Otro plan")
+        state.approve_plan()
+        state.record_evidence_assessment(assessment)
+        assert state.policy_approvals == ()
+    elif variation == "evidence":
+        state.record_evidence_assessment(
+            EvidenceAssessment("insufficient", (), ("impacto",), (), "stop", 0.0)
+        )
+    else:
+        grant = None
+
+    with pytest.raises(AgentExecutionError):
+        agent.run("Cambiar saludo", state, mode="apply_changes",
+                  proposal=proposal, authorization=grant)
+    assert llm.calls == 1
+    assert path.read_bytes() == original
+    assert state.files_modified == ()
+
+
+@pytest.mark.parametrize("target", ["../outside.py", "private.key", ".git/config", "alias.py"])
+def test_scoped_policy_denies_unsafe_targets(python_project: Path, target: str) -> None:
+    if target == "alias.py":
+        (python_project / target).symlink_to(python_project / "other.py")
+    decision = ScopedWritePolicy(python_project).evaluate(target, (target,))
+    assert not decision.allowed
+    assert (python_project / "other.py").read_text(encoding="utf-8") == "UNCHANGED = True\n"
+
+
+@pytest.mark.parametrize("problem", ["missing_scope", "stale", "new_interface", "extra_statement"])
+def test_free_text_does_not_replace_verified_scope(python_project, problem):
+    state = ready_state("app.py", with_assessment=False)
+    agent = ImplementerAgent(
+        llm_client=FakeImplementerLLM(
+            path="app.py", old_text='GREETING = "hello"', new_text='GREETING = "hola"'
+        ),
+        write_policy=ScopedWritePolicy(python_project),
+    )
+    path = python_project / "app.py"
+    original = path.read_bytes()
+    proposal = agent.run("Cambiar", state)
+    change, = proposal.changes
+    if problem != "missing_scope":
+        source = original + b"# old version\n" if problem == "stale" else original
+        state.impact_scopes = tuple(inspect_scopes("app.py", {"app.py": source}, ()))
+    if problem == "new_interface":
+        change = replace(change, new_text='DIFFERENT = "hola"')
+    if problem == "extra_statement":
+        change = replace(change, new_text='GREETING = "hola"\nOTHER = True')
+    assessment = agent.assess_evidence(
+        "Cambiar", state, validation_available=True, proposed_changes=(change,)
+    )
+    assert assessment.status == "partial"
+    assert assessment.missing_information == ("impacto del cambio",)
+    assert not state.verified_impacts
+    assert path.read_bytes() == original and state.commands_executed == ()
+
+
+def test_function_interface_is_bound_to_inspected_scope():
+    source = "def normalize(value): return value.strip()\n"
+    scope, = inspect_scopes("text.py", {"text.py": source.encode()}, ())
+    assert scope.preserves_boundary(source, source.replace("strip()", "lower()"))
+    assert not scope.preserves_boundary(source, source.replace("(value)", "(value, mode)"))
+
+
+@pytest.mark.parametrize("case", ["correction", "stale", "different_proposal", "no_intent", "no_source"])
+def test_observed_value_and_requirement_are_independent_of_language(tmp_path, case):
+    path = tmp_path / "status.js"
+    path.write_text('function status() { return "pending"; }\n')
+    request = "Explicá status.js" if case == "no_intent" else "Repará el defecto en status.js"
+    state = TaskState.create(request)
+    state.propose_plan("Revisar el estado y verificar el resultado.")
+    state.approve_plan()
+    state.add_repository_finding("Arquitectura: módulo de estado.")
+    state.add_subagent_result(SubagentResult(
+        "explorer", "Inspeccionar", "completed", files_relevant=("status.js",),
+        summary='status.js devuelve "pending", lo que contradice api.md que exige "ready".',
+    ))
+    state.impact_scopes = tuple(inspect_scopes("status.js", {"status.js": path.read_bytes()}, ()))
+    contract = EvidenceFragment(
+        "rag", "rag://api/0", 'status.js returns "ready".', metadata={"path_or_url": "api.md"}
+    )
+    if case != "no_source":
+        state.research_fragments = (contract,)
+    source = contract.to_source()
+    state.add_source(source)
+    state.add_subagent_result(SubagentResult(
+        "researcher", "Consultar", "completed", sources=(source,), confidence=0.95,
+    ))
+    agent = ImplementerAgent(
+        llm_client=FakeImplementerLLM(
+            path="status.js", old_text='"pending"',
+            new_text='"other"' if case == "different_proposal" else '"ready"',
+        ),
+        write_policy=ScopedWritePolicy(tmp_path),
+    )
+    proposal = agent.run(request, state)
+    if case == "stale":
+        path.write_text(path.read_text() + "// edición externa\n")
+    before = path.read_bytes()
+    result = agent.assess_evidence(
+        request, state, proposed_changes=proposal.changes, validation_available=True,
+    )
+    if case == "correction":
+        assert result.status == "sufficient"
+        assert state.verified_impacts[0].behavior.observed == '"pending"'
+    else:
+        assert result.status == "insufficient" and result.recommended_action == "request_help"
+        assert any("contradictorias" in risk for risk in result.risks)
+    assert path.read_bytes() == before and not state.files_modified and not state.commands_executed

@@ -9,8 +9,10 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any, Literal, Mapping, Sequence
 
+from agents.analysis_summary import citation_excerpt
 from agents.base import AgentContext, AgentExecutionError, AgentInput, BaseAgent
 from core.llm_client import LLMClient
+from core.observability import ObservabilityClient
 from core.research_ports import (
     EvidenceFragment,
     KnowledgeRetriever,
@@ -20,6 +22,7 @@ from core.research_ports import (
 from core.settings import AgentSettings
 from core.task_state import SourceOrigin, SourceReference, SubagentResult, TaskState
 from core.profiles import ProjectProfile
+from security.policy_engine import PolicyContext
 from tools.registry import ToolRegistry
 
 __all__ = [
@@ -125,7 +128,7 @@ class ResearcherAgent(BaseAgent):
         self,
         *,
         llm_client: LLMClient,
-        project_memory: ProjectMemoryProvider,
+        project_memory: ProjectMemoryProvider | None,
         knowledge_retriever: KnowledgeRetriever,
         web_search: WebSearchProvider | None = None,
         sufficiency_evaluator: EvidenceSufficiencyEvaluator | None = None,
@@ -152,12 +155,13 @@ class ResearcherAgent(BaseAgent):
         cls,
         *,
         llm_client: LLMClient,
-        project_memory: ProjectMemoryProvider,
+        project_memory: ProjectMemoryProvider | None,
         knowledge_retriever: KnowledgeRetriever,
         settings: AgentSettings,
         sufficiency_evaluator: EvidenceSufficiencyEvaluator | None = None,
         name: str = "researcher",
         profile: ProjectProfile | None = None,
+        observability: ObservabilityClient | None = None,
     ) -> "ResearcherAgent":
         """Compone Researcher con el fallback web habilitado por configuración."""
         provider: WebSearchProvider | None = None
@@ -168,7 +172,14 @@ class ResearcherAgent(BaseAgent):
             web_config.setdefault(
                 "priority_domains", list((profile or ProjectProfile()).priority_web_domains)
             )
-            provider = ConfiguredWebSearchProvider(WebSearchConfig.from_dict(web_config))
+            config = settings.agent_config
+            provider = ConfiguredWebSearchProvider(
+                policy_context=PolicyContext(
+                    name, config.workspace.path, config=config, settings=settings,
+                    profile=config.profile,
+                ) if config else None,
+                config=WebSearchConfig.from_dict(web_config), observability=observability,
+            )
         return cls(
             llm_client=llm_client,
             project_memory=project_memory,
@@ -201,10 +212,12 @@ class ResearcherAgent(BaseAgent):
         with self._error_guard(task_state, action="investigar"):
             query = self.build_research_query(instruction, task_state, context)
 
-            queries.append(ResearchQuery("project_memory", query))
-            memory = self._validate_fragments(
-                self.project_memory.search(query, limit=5), "project_memory"
-            )
+            memory = ()
+            if self.project_memory is not None:
+                queries.append(ResearchQuery("project_memory", query))
+                memory = self._validate_fragments(
+                    self.project_memory.search(query, limit=5), "project_memory"
+                )
 
             rag_fragments: list[EvidenceFragment] = []
             for rag_query in self.build_rag_queries(instruction, task_state):
@@ -227,7 +240,7 @@ class ResearcherAgent(BaseAgent):
                         "RAG trace: "
                         + json.dumps(self._compact_rag_audit(audit), ensure_ascii=False)
                     )
-            rag = self._deduplicate_rag(rag_fragments)
+            rag = self._deduplicate_rag(rag_fragments, analysis=self._is_analysis(task_state))
 
             repository = self._repository_fragments(task_state, context)
             fragments = list(self._deduplicate_fragments((*repository, *memory, *rag)))
@@ -331,6 +344,11 @@ class ResearcherAgent(BaseAgent):
                 )
                 raise
 
+        if (task_state.inspect_changes or deterministic) and subagent_result.status == "completed":
+            task_state.research_fragments = self._deduplicate_fragments((
+                *task_state.research_fragments,
+                *(item for item in fragments if item.origin == "rag"),
+            ))
         task_state.add_source(
             SourceReference(
                 "inference",
@@ -431,6 +449,10 @@ class ResearcherAgent(BaseAgent):
             queries.append("Kotlin sealed classes")
         if "null safety" in text or "nulabilidad" in text:
             queries.append("Kotlin null safety")
+        if (self._is_analysis(task_state) and "kotlin" in text
+                and any(term in text for term in analysis_terms)
+                and not any(term in text for term in ("sealed", "null safety", "nulabilidad"))):
+            queries.append("Kotlin basic syntax package imports")
         if not queries:
             subject = project_name or "project"
             queries.append(f"{subject} {self._compact_instruction(instruction, limit=160)}")
@@ -643,11 +665,11 @@ class ResearcherAgent(BaseAgent):
         )
         sections = [
             "Evidencia confirmada del repositorio: " + references(repository),
-            "Evidencia confirmada por RAG: " + references(rag),
+            "Fragmentos RAG aceptados por Researcher: " + references(rag),
             "Coincidencias entre repositorio y RAG: " + corroboration,
             "Inferencias razonables: las responsabilidades detalladas deben validarse contra los archivos citados.",
             "Información no confirmada: " + ("; ".join(useful_missing) or "Ninguna adicional."),
-            "Fuentes utilizadas: " + references(fragments, 16),
+            "Fuentes consultadas: " + references(fragments, 16),
             "Evidencia descartada o insuficiente: consultar las entradas RAG trace del estado.",
         ]
         summary = "\n".join(sections)
@@ -668,8 +690,27 @@ class ResearcherAgent(BaseAgent):
 
     @staticmethod
     def _deduplicate_rag(
-        fragments: Sequence[EvidenceFragment], *, limit: int = 6
+        fragments: Sequence[EvidenceFragment], *, limit: int = 6, analysis: bool = False
     ) -> tuple[EvidenceFragment, ...]:
+        if analysis:
+            # Una misma referencia puede responder mejor a la segunda consulta.
+            # Reservar lugar para documentos distintos antes del límite global.
+            preferred = {}
+            ranked = sorted(fragments, key=lambda item: item.relevance, reverse=True)
+            for item in ranked:
+                excerpt = citation_excerpt(item)
+                if not excerpt:
+                    continue
+                meta = item.metadata or {}
+                document = meta.get("document_id") or meta.get("source_name") or item.reference
+                prior = preferred.get(document)
+                if prior is None or len(citation_excerpt(prior).split()) < 8 <= len(excerpt.split()):
+                    preferred[document] = item
+            unique = {}
+            for item in (*preferred.values(), *ranked):
+                unique.setdefault((item.reference, item.content), item)
+            return tuple(unique.values())[:limit]
+
         best: dict[tuple[str, str], EvidenceFragment] = {}
         for fragment in fragments:
             key = (fragment.reference, fragment.content)

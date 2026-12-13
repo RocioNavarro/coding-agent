@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+from time import perf_counter
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -163,6 +164,136 @@ def sanitize_observability_data(value: Any) -> Any:
     return value
 
 
+@dataclass
+class _TaskTrace:
+    """Estado de una sola ejecución, aislado incluso si se reutiliza el task_id."""
+
+    client: LangfuseObservabilityClient
+    event: ObservabilityEvent
+    started: float = field(default_factory=perf_counter)
+    spans: dict[str, Any] = field(default_factory=dict)
+    result: dict[str, Any] = field(default_factory=dict)
+    usage: dict[str, int] = field(default_factory=dict)
+
+    def start(self, parent_id: str | None, **arguments: Any) -> Any:
+        parent = self.spans.get(parent_id) or self.spans.get(self.event.event_id)
+        if parent is None:
+            return None  # Si falló la raíz, no crear trazas huérfanas.
+        try:
+            return parent.start_observation(**arguments)
+        except Exception:
+            self.client._logger.warning("No se pudo iniciar la observación hija.")
+            return None
+
+    def finish(self, key: str, **updates: Any) -> None:
+        span = self.spans.pop(key, None)
+        if span is None:
+            return
+        try:
+            if updates:
+                span.update(**sanitize_observability_data(updates))
+        except Exception:
+            self.client._logger.warning("No se pudo actualizar la observación.")
+        finally:
+            try:
+                span.end()
+            except Exception:
+                self.client._logger.warning("No se pudo cerrar la observación.")
+
+    def record(self, event: ObservabilityEvent, arguments: dict[str, Any]) -> None:
+        payload = arguments["input"]
+        if event.event_type == "task" and event.event_id == self.event.event_id:
+            arguments["input"] = payload["request"]
+            arguments["metadata"]["mode"] = payload["mode"]
+            self.spans[event.event_id] = self.client._client.start_observation(**arguments)
+        elif event.name == "orchestrated-task-finished":
+            self.result = payload
+        elif event.event_id and event.event_id in self.spans:
+            self.finish(event.event_id, output=payload.get("output"), metadata=payload)
+        else:
+            if event.event_type == "llm_call":
+                for key, value in arguments["usage_details"].items():
+                    metric = key.removesuffix("_tokens")
+                    self.usage[metric] = self.usage.get(metric, 0) + value
+                arguments["metadata"]["tool_calls"] = payload.get("tool_calls", [])
+                arguments.pop("cost_details", None)  # La estimación queda sólo en metadata.
+                arguments["output"] = payload.get("response", payload.get("error"))
+                arguments["input"] = payload.get("prompt")
+                if "error" in payload:
+                    arguments["level"] = "ERROR"
+            child = self.start(event.parent_event_id, **arguments)
+            if child is not None:
+                child.end()
+
+    def close(self, error: str | None) -> None:
+        root = self.event.event_id
+        for key in reversed(tuple(self.spans)):
+            if key != root:
+                self.finish(key, level="ERROR", status_message="Etapa interrumpida")
+        metadata = dict(self.result)
+        output = metadata.pop("result", None)
+        if error or not self.result:
+            metadata.update(status="error", error_count=1, error=error or "Resultado ausente")
+            output = metadata["error"]
+        metadata.update(mode=self.event.payload.get("mode"), task_id=self.event.task_id,
+                        duration_ms=(perf_counter() - self.started) * 1000)
+        if self.usage:
+            metadata["llm_usage"] = self.usage
+        level = {"error": "ERROR", "blocked": "WARNING"}.get(metadata.get("status"), "DEFAULT")
+        self.finish(root, metadata=metadata, output=output, level=level)
+
+
+_ACTIVE_TRACE: ContextVar[_TaskTrace | None] = ContextVar("active_task_trace", default=None)
+
+
+@contextmanager
+def task_observation(client: ObservabilityClient, event: ObservabilityEvent):
+    """Mantiene la raíz abierta hasta la salida de MainAgent, incluso por excepción."""
+    trace = _TaskTrace(client, event) if isinstance(client, LangfuseObservabilityClient) else None
+    token = _ACTIVE_TRACE.set(trace)
+    error = None
+    try:
+        with observation_context(task_id=event.task_id, parent_event_id=None):
+            emit_observation(client, event)
+        with observation_context(task_id=event.task_id, parent_event_id=event.event_id):
+            yield
+    except BaseException as exc:
+        error = type(exc).__name__
+        raise
+    finally:
+        _ACTIVE_TRACE.reset(token)
+        if trace:
+            trace.close(error)
+
+
+@contextmanager
+def observation_step(name: str, *, kind: str = "chain", **metadata: Any):
+    """Etapa interna opcional. El cuerpo se ejecuta una sola vez, aun si falla el SDK."""
+    trace = _ACTIVE_TRACE.get()
+    output: dict[str, Any] = {}
+    if trace is None:
+        yield output
+        return
+    task, parent, agent = _CURRENT_CONTEXT.get()
+    key = f"{parent}:{name}"
+    child = trace.start(parent, name=name, as_type=kind,
+                        metadata=sanitize_observability_data(metadata))
+    if child is None:
+        yield output
+        return
+    trace.spans[key] = child
+    token = _CURRENT_CONTEXT.set((task, key, agent))
+    try:
+        yield output
+    except BaseException as exc:
+        trace.finish(key, level="ERROR", status_message=type(exc).__name__)
+        raise
+    else:
+        trace.finish(key, output=output or None)
+    finally:
+        _CURRENT_CONTEXT.reset(token)
+
+
 class LangfuseObservabilityClient:
     """Adaptador tolerante a fallos para Langfuse Python SDK v4."""
 
@@ -206,6 +337,10 @@ class LangfuseObservabilityClient:
                     arguments["cost_details"] = {
                         "estimated_cost": event.estimated_cost
                     }
+            trace = _ACTIVE_TRACE.get()
+            if trace is not None and trace.client is self:
+                trace.record(event, arguments)
+                return
             parent_context = self._contexts.get(event.parent_event_id or "")
             if parent_context is None and event.task_id:
                 parent_context = self._task_roots.get(event.task_id)
@@ -217,20 +352,20 @@ class LangfuseObservabilityClient:
             observation = self._client.start_observation(**arguments)
             if event.event_id:
                 trace_id = getattr(observation, "trace_id", None)
-                observation_id = getattr(observation, "observation_id", None)
+                observation_id = getattr(observation, "id", None) or getattr(observation, "observation_id", None)
                 if trace_id and observation_id:
                     self._contexts[event.event_id] = (trace_id, observation_id)
                     if event.event_type == "task" and event.task_id:
                         self._task_roots[event.task_id] = (trace_id, observation_id)
             observation.end()
         except Exception as error:
-            self._logger.warning("Langfuse no pudo registrar el evento: %s", error)
+            self._logger.warning("Langfuse no pudo registrar el evento: %s", sanitize_observability_data(str(error)))
 
     def flush(self) -> None:
         try:
             self._client.flush()
         except Exception as error:
-            self._logger.warning("Langfuse no pudo enviar eventos pendientes: %s", error)
+            self._logger.warning("Langfuse no pudo enviar eventos pendientes: %s", sanitize_observability_data(str(error)))
 
     @staticmethod
     def _observation_type(event_type: ObservabilityEventType) -> str:
@@ -277,6 +412,13 @@ def observation_context(
     *, task_id: str | None, parent_event_id: str | None, agent: str | None = None
 ):
     """Propaga relación lógica a eventos internos sin acoplar componentes."""
+    trace = _ACTIVE_TRACE.get()
+    if (trace and task_id == trace.event.task_id and agent and parent_event_id
+            and parent_event_id != trace.event.event_id and parent_event_id not in trace.spans):
+        child = trace.start(trace.event.event_id, name=agent, as_type="agent",
+                            input=sanitize_observability_data(trace.event.payload["request"]))
+        if child is not None:
+            trace.spans[parent_event_id] = child
     token = _CURRENT_CONTEXT.set((task_id, parent_event_id, agent))
     try:
         yield
@@ -316,6 +458,6 @@ def build_observability_client(
         return LangfuseObservabilityClient(sdk_client, logger=selected_logger)
     except Exception as error:
         selected_logger.warning(
-            "Observabilidad Langfuse no disponible; se usa NoOp: %s", error
+            "Observabilidad Langfuse no disponible; se usa NoOp: %s", sanitize_observability_data(str(error))
         )
         return NoOpObservabilityClient()

@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from core.llm_client import LLMClient
+from core.observability import observation_step
 from core.models import LLMResponse, Message, ToolCall
 from core.task_state import ErrorRecord, SourceReference, SubagentResult, TaskState
 from tools.registry import ToolRegistry
@@ -230,7 +231,9 @@ class BaseAgent(ABC):
             self.validate_tool_calls(response.tool_calls, tools)
             messages = [*messages, response.assistant_message]
             for call in response.tool_calls:
-                execution = tools.execute(call.name, call.arguments)
+                with observation_step(call.name, kind="tool", tool_call_id=call.id) as step:
+                    execution = tools.execute(call.name, call.arguments)
+                    step["success"] = execution.get("success")
                 messages.append(
                     Message(
                         role="tool",

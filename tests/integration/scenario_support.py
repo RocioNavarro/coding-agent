@@ -11,7 +11,12 @@ from agents.researcher import EvidenceFragment, ResearcherAgent
 from agents.tester import (
     StaticCommandProvider, TesterAgent, TesterLimits, ValidationCommand,
 )
-from core.planned_operations import PolicyPreflight
+from core.models import EvidenceAssessment
+from core.task_state import TaskState
+from core.planned_operations import (
+    ExecutionAuthorization, PlannedOperationResult, PolicyPreflight,
+    command_operation, plan_version,
+)
 from core.settings import AgentSettings
 from security.policy_engine import (
     AgentToolPermissions, PolicyContext, PolicyEngine,
@@ -63,21 +68,6 @@ def explorer_for(
         project_memory=memory,
         observability=observability,
     )
-
-
-class StructuredCommandExplorer:
-    """Decora Explorer con un comando explícitamente estructurado para el escenario."""
-
-    def __init__(self, explorer: ExplorerAgent, command: str) -> None:
-        self.explorer = explorer
-        self.command = command
-        self.calls = 0
-
-    def run(self, instruction, state, *args, **kwargs):
-        self.calls += 1
-        result = self.explorer.run(instruction, state, *args, **kwargs)
-        state.add_observation(f"Structured command: {self.command}")
-        return result
 
 
 def researcher_for(memory, rag, web=None) -> ResearcherAgent:
@@ -149,3 +139,17 @@ def preflight_for(
             settings=AgentSettings(supervision_enabled=False),
         ),
     )
+
+def validate_with_preflight(tester: TesterAgent, instruction: str, state: TaskState):
+    """Prepara el contrato del orquestador para pruebas aisladas del Tester."""
+    state.approve_plan("Validar los cambios del proyecto de prueba")
+    state.record_evidence_assessment(
+        EvidenceAssessment("sufficient", ("fixture",), (), (), "proceed", 1.0)
+    )
+    commands = tester.prepare_commands(state, state.files_modified)
+    intent = PlannedOperationResult(tuple(
+        command_operation(cmd, plan_version(state.approved_plan), index)
+        for index, cmd in enumerate(commands)
+    ))
+    grant = ExecutionAuthorization(state, preflight_for(tester.root), intent)
+    return tester.run(instruction, state, authorization=grant, commands=commands)

@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from fnmatch import fnmatch
 from pathlib import Path
 import re
-from typing import Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 from agents.base import AgentContext, BaseAgent
 from agents.project_memory import MemoryCorruptionError, ProjectMemory, ProjectMemoryError
@@ -19,6 +19,9 @@ from agents.repository_detection import (
     RepositorySnapshot,
     TechnologyDetector,
 )
+from core.impact import inspect_scopes
+from security.policy_engine import AgentToolPermissions, PolicyContext, PolicyEngine
+from core.settings import AgentSettings
 from core.llm_client import LLMClient
 from core.task_state import SourceReference, SubagentResult, TaskState
 from core.profiles import ProjectProfile
@@ -26,7 +29,7 @@ from core.observability import (
     NoOpObservabilityClient, ObservabilityClient, ObservabilityEvent,
     emit_observation,
 )
-from tools.definitions import ToolDefinition
+from tools.definitions import ToolDefinition, ToolValidationError
 from tools.registry import ToolRegistry
 
 
@@ -168,6 +171,7 @@ class ExplorerAgent(BaseAgent):
         profile: ProjectProfile | None = None,
         observability: ObservabilityClient | None = None,
         name: str = "explorer",
+        settings: AgentSettings | None = None,
     ) -> None:
         super().__init__(
             name=name,
@@ -182,7 +186,13 @@ class ExplorerAgent(BaseAgent):
         self.repository_root = root
         self.project_memory = project_memory
         self.observability = observability or NoOpObservabilityClient()
-        self.profile = profile or ProjectProfile()
+        config = settings.agent_config if settings else None
+        self.profile = config.profile if config else profile or ProjectProfile()
+        self.policy = PolicyContext(
+            name, root, AgentToolPermissions(EXPLORER_ALLOWED_TOOLS),
+            config=config, settings=settings, profile=self.profile,
+        )
+        self.engine = PolicyEngine(known_tools=EXPLORER_ALLOWED_TOOLS)
         self.detectors = tuple(
             detectors
             if detectors is not None
@@ -190,11 +200,15 @@ class ExplorerAgent(BaseAgent):
         )
         if not all(isinstance(detector, RepositoryDetector) for detector in self.detectors):
             raise TypeError("Todos los detectores deben implementar RepositoryDetector.")
-        self.tool_registry = build_explorer_registry(root)
+        self.tool_registry = build_explorer_registry(root, policy=self.policy, engine=self.engine)
 
     def specialization_prompt(self) -> str:
         return (
             "El contexto contiene una exploración acotada generada por detectores. "
+            "Para un cambio, documentá en findings su impacto con evidencia concreta "
+            "sobre componente, comportamiento actual y esperado, firma, tests y consumidores. "
+            "Distinguí referencias verificadas, posibles efectos secundarios e incertidumbres. "
+            "Marcá los archivos relevantes en files_relevant. "
             "No asumas tecnologías ausentes ni haber leído fuentes no inspeccionadas. "
             "Si la inspección estática produjo evidencia, no marques como blocker una "
             "mera incertidumbre ni la prohibición de ejecutar comandos; registralas como "
@@ -246,12 +260,64 @@ class ExplorerAgent(BaseAgent):
                 "No solicitar escritura, instalaciones, comandos mutadores ni web.",
             ),
         )
-        return super().run(
+        tools = self.tool_registry
+        if available_tools is not None:
+            tools = _ExplorerRegistry(self.policy, self.engine)
+            for name in sorted(self.allowed_tools):
+                definition = available_tools.get(name)
+                if definition is not None:
+                    tools.register(definition)
+        result = super().run(
             instruction,
             task_state,
             bounded_context,
-            available_tools or self.tool_registry,
+            tools,
         )
+
+        if result.status == "completed" and task_state.inspect_changes:
+            self._inspect_impact(report.inventory, result, task_state, existing)
+        return result
+
+    def _inspect_impact(
+        self, inventory: RepositoryInventory, result: SubagentResult,
+        state: TaskState, context: AgentContext,
+    ) -> None:
+        """Amplía la búsqueda de referencias una sola vez durante la recuperación."""
+        previous = state.evidence_assessment
+        retry = previous is not None and "impacto del cambio" in previous.missing_information
+        targets = context.files if retry else result.files_relevant
+        targets = tuple(path for path in targets if path in inventory.files)[:12]
+        related = sorted(inventory.source_files, key=lambda path: (
+            path not in result.files_relevant,
+            not any(Path(target).stem in Path(path).stem for target in targets),
+            path not in inventory.test_files,
+        ))
+        candidates = tuple(dict.fromkeys((*targets, *related)))[:48 if retry else 16]
+        contents: dict[str, bytes] = {}
+        for path in candidates:
+            if not self._read_allowed(path):
+                continue
+            source = self.repository_root / path
+            try:
+                if (source.resolve() != source or not source.is_file()
+                        or source.stat().st_nlink != 1 or source.stat().st_size > MAX_SELECTED_FILE_BYTES):
+                    continue
+                contents[path] = source.read_bytes()
+                state.record_file_read(path)
+            except OSError:
+                continue
+        scopes = []
+        for path in targets:
+            if path in contents:
+                try:
+                    scopes.extend(inspect_scopes(path, contents, inventory.test_files))
+                except (SyntaxError, ValueError, RecursionError):
+                    continue
+        state.impact_scopes = tuple(scopes)
+        for scope in scopes:
+            state.add_source(SourceReference("repository", scope.path, "Código inspeccionado"))
+            for path in scope.tests:
+                state.add_source(SourceReference("repository", path, "Test con referencia comprobada"))
 
     def explore(self, instruction: str) -> ExplorerReport:
         inventory, contents, metrics = self._scan()
@@ -440,9 +506,14 @@ class ExplorerAgent(BaseAgent):
                         raise ValueError("El repositorio supera el límite de exploración.")
         return tuple(sorted(files)), tuple(sorted(directories))
 
+    def _read_allowed(self, path: str) -> bool:
+        return self.engine.evaluate("read_file", {"path": path}, self.policy).outcome == "allow"
+
     def _read_selected(self, paths: Sequence[str]) -> dict[str, str]:
         contents: dict[str, str] = {}
         for relative in paths:
+            if not self._read_allowed(relative):
+                continue
             path = self.repository_root / relative
             try:
                 if path.stat().st_size <= MAX_SELECTED_FILE_BYTES:
@@ -650,9 +721,7 @@ class ExplorerAgent(BaseAgent):
                 + "; evidencia: configuración Gradle."
             )
         for command in report.documented_gradle_commands:
-            state.add_observation(
-                f"Comando detectado: {command}; evidencia: archivos Gradle, scripts o CI."
-            )
+            state.record_detected_command(command, "archivos Gradle, scripts o CI")
         for path in report.functional_files:
             state.add_source(
                 SourceReference("repository", path, "implementación funcional representativa")
@@ -686,9 +755,7 @@ class ExplorerAgent(BaseAgent):
                     SourceReference("repository", evidence.path, evidence.detail)
                 )
             for command in detection.commands:
-                state.add_observation(
-                    f"Comando detectado: {command}; evidencia: {paths}."
-                )
+                state.record_detected_command(command, paths)
         for path in report.inventory.files_inspected:
             state.record_file_read(path)
 
@@ -937,7 +1004,7 @@ class ExplorerAgent(BaseAgent):
         warnings: list[str] = []
         if settings_path is not None:
             content = contents.get(settings_path)
-            if content is None:
+            if content is None and self._read_allowed(settings_path):
                 try:
                     candidate = self.repository_root / settings_path
                     if candidate.stat().st_size <= MAX_SELECTED_FILE_BYTES:
@@ -965,11 +1032,54 @@ class ExplorerAgent(BaseAgent):
         return tuple(modules), infrastructure, tuple(warnings)
 
 
-def build_explorer_registry(repository_root: str | Path) -> ToolRegistry:
+class _ExplorerRegistry(ToolRegistry):
+    """Autoriza herramientas propias e inyectadas con la misma política de lectura."""
+
+    def __init__(self, policy: PolicyContext, engine: PolicyEngine) -> None:
+        super().__init__()
+        self.policy = policy
+        self.engine = engine
+
+    def register(self, tool: ToolDefinition) -> None:
+        """El registro valida el esquema y completa defaults antes de esta guarda."""
+        def guarded(**values: Any) -> Any:
+            path = values.get("path")
+            if isinstance(path, str) and path.strip():
+                relative = Path(path)
+                if relative.is_absolute() or ".." in relative.parts:
+                    raise ToolValidationError("Ruta no permitida.")
+                candidate = self.policy.workspace / relative
+                if candidate.resolve() != candidate:
+                    raise ToolValidationError("Ruta no permitida.")
+                values["path"] = relative.as_posix()
+            decision = self.engine.evaluate(
+                tool.name, values, self.policy, modifies_system=tool.modifies_system,
+            )
+            if decision.outcome != "allow":
+                raise ToolValidationError(decision.reason)
+            return tool.executor(**values)
+
+        super().register(replace(tool, executor=guarded))
+
+
+def build_explorer_registry(
+    repository_root: str | Path, *, policy: PolicyContext | None = None,
+    engine: PolicyEngine | None = None,
+) -> ToolRegistry:
     """Crea cuatro tools de lectura confinadas a la raíz de Explorer."""
     root = Path(repository_root).resolve()
     if not root.is_dir():
         raise ValueError("La raíz del repositorio debe existir.")
+
+    policy = policy or PolicyContext("explorer", root, AgentToolPermissions(EXPLORER_ALLOWED_TOOLS))
+    if policy.workspace != root:
+        raise ValueError("El workspace de Explorer no coincide con la política.")
+    engine = engine or PolicyEngine(known_tools=EXPLORER_ALLOWED_TOOLS)
+
+    def visible(item: Path) -> bool:
+        path = item.relative_to(root).as_posix()
+        tool = "list_files" if item.is_dir() else "read_file"
+        return engine.evaluate(tool, {"path": path}, policy).outcome == "allow"
 
     def resolve(relative: str) -> Path:
         candidate = Path(relative)
@@ -988,7 +1098,7 @@ def build_explorer_registry(repository_root: str | Path) -> ToolRegistry:
         while pending and len(result) < MAX_DISCOVERED_FILES:
             directory = pending.pop()
             for item in directory.iterdir():
-                if item.is_symlink() or item.name == ".env":
+                if item.is_symlink() or item.name == ".env" or not visible(item):
                     continue
                 if item.is_dir() and item.name not in IGNORED_DIRECTORIES:
                     pending.append(item)
@@ -1003,7 +1113,7 @@ def build_explorer_registry(repository_root: str | Path) -> ToolRegistry:
         return [
             item.relative_to(root).as_posix()
             for item in sorted(directory.iterdir(), key=lambda item: item.name)
-            if not item.is_symlink() and item.name not in IGNORED_DIRECTORIES and item.name != ".env"
+            if not item.is_symlink() and item.name not in IGNORED_DIRECTORIES and visible(item)
         ][:MAX_TOOL_RESULTS]
 
     def find_files(pattern: str) -> list[str]:
@@ -1023,6 +1133,8 @@ def build_explorer_registry(repository_root: str | Path) -> ToolRegistry:
         if not query.strip():
             raise ValueError("query no puede estar vacío.")
         base = resolve(path)
+        if base.is_file() and not visible(base):
+            raise ToolValidationError("Lectura no autorizada para search_text.")
         candidates = [base] if base.is_file() else [item for item in visible_files() if item.is_relative_to(base)]
         matches: list[str] = []
         for candidate in candidates:
@@ -1041,7 +1153,7 @@ def build_explorer_registry(repository_root: str | Path) -> ToolRegistry:
     def schema(properties: dict[str, dict[str, object]], required: list[str] | None = None) -> dict[str, object]:
         return {"type": "object", "properties": properties, "required": required or [], "additionalProperties": False}
 
-    registry = ToolRegistry()
+    registry = _ExplorerRegistry(policy, engine)
     definitions = (
         ToolDefinition("list_files", "Lista una carpeta.", schema({"path": {"type": "string", "default": "."}}), list_files, False),
         ToolDefinition("find_files", "Busca archivos por glob.", schema({"pattern": {"type": "string"}}, ["pattern"]), find_files, False),

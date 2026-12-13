@@ -2,17 +2,17 @@
 
 from __future__ import annotations
 
-import re
 import shlex
 import subprocess
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from time import perf_counter
 from typing import Literal, Sequence
 
 from agents.base import AgentContext, BaseAgent
 from core.llm_client import LLMClient
+from core.planned_operations import ExecutionAuthorization, PolicyPreflight
 from core.profiles import ProjectProfile
 from core.progress import ProgressAssessment, ProgressMonitor
 from core.settings import AgentSettings
@@ -21,6 +21,7 @@ from core.observability import (
     NoOpObservabilityClient, ObservabilityClient, ObservabilityEvent,
     emit_observation,
 )
+from security.process_environment import local_process_env
 from security.command_policy import CommandPolicyError, validate_command
 from security.policy_engine import PolicyContext, PolicyDecision, PolicyEngine
 from tools.registry import ToolRegistry
@@ -93,6 +94,24 @@ class ValidationRecord:
     status: ValidationStatus
     attempts: int
 
+    def to_tool_call(self, index: int) -> ToolExecutionRecord:
+        """Representación única para registrar y cotejar la ejecución."""
+        return ToolExecutionRecord(
+            f"tester-{index}",
+            "validation_command",
+            {"command": self.command, "origin": self.origin},
+            self.status == "passed",
+            {
+                "exit_code": self.exit_code,
+                "duration_ms": self.duration_ms,
+                "output": self.output,
+                "status": self.status,
+                "attempts": self.attempts,
+                "evidence": self.evidence,
+            },
+            None if self.status == "passed" else self.output,
+        )
+
 
 @dataclass(frozen=True)
 class TesterResult:
@@ -114,12 +133,6 @@ class ValidationCommandProvider(ABC):
         """Devuelve comandos existentes; nunca debe inventarlos."""
 
 
-_EXPLORER_COMMAND_RE = re.compile(
-    r"Comando detectado:\s*(?P<command>.*?);\s*evidencia:\s*(?P<evidence>.*?)\.?$",
-    re.IGNORECASE,
-)
-
-
 class TaskStateCommandProvider(ValidationCommandProvider):
     """Recupera comandos que Explorer registró con su evidencia concreta."""
 
@@ -127,14 +140,10 @@ class TaskStateCommandProvider(ValidationCommandProvider):
         self, task_state: TaskState, modified_files: Sequence[str]
     ) -> Sequence[ValidationCommand]:
         commands: list[ValidationCommand] = []
-        for observation in task_state.observations:
-            match = _EXPLORER_COMMAND_RE.search(observation)
-            if match is None:
-                continue
-            evidence = match.group("evidence").strip()
+        for command, evidence in task_state.detected_commands:
             commands.append(
                 ValidationCommand(
-                    command=match.group("command").strip(),
+                    command=command,
                     origin=self._origin_from_evidence(evidence),
                     evidence=evidence,
                     priority=50,
@@ -179,6 +188,10 @@ class SubprocessValidationExecutor(ValidationExecutor):
             raise ValueError("repository_root debe ser un directorio existente.")
         self._root = root
 
+    @property
+    def root(self) -> Path:
+        return self._root
+
     def execute(self, command: str, *, timeout_seconds: float) -> CommandOutcome:
         arguments = shlex.split(command)
         started = perf_counter()
@@ -186,6 +199,7 @@ class SubprocessValidationExecutor(ValidationExecutor):
             completed = subprocess.run(
                 arguments,
                 cwd=self._root,
+                env=local_process_env(),
                 shell=False,
                 capture_output=True,
                 text=True,
@@ -242,6 +256,9 @@ class ValidationSafetyPolicy:
             return False, f"Comando inválido: {error}"
         if not arguments:
             return False, "El comando está vacío."
+        executable = Path(arguments[0])
+        if executable.is_absolute() or not (self._root / executable).resolve().is_relative_to(self._root):
+            return False, "El ejecutable debe provenir del PATH o del workspace."
         lowered = {argument.casefold() for argument in arguments[1:]}
         if lowered & self._FORBIDDEN_ACTIONS:
             return False, "El comando solicita una operación mutadora o instalación."
@@ -280,6 +297,7 @@ class TesterAgent(BaseAgent):
             allowed_tools=(),
             llm_client=llm_client,
         )
+        self.root = Path(repository_root).resolve()
         self.providers = tuple(providers)
         self.executor = executor or SubprocessValidationExecutor(repository_root)
         self.limits = limits or TesterLimits()
@@ -306,6 +324,9 @@ class TesterAgent(BaseAgent):
         task_state: TaskState,
         context: AgentContext | None = None,
         available_tools: ToolRegistry | None = None,
+        *,
+        authorization: ExecutionAuthorization | None = None,
+        commands: tuple[ValidationCommand, ...] | None = None,
     ) -> TesterResult:
         with self._error_guard(task_state, action="validar"):
             modified = task_state.files_modified
@@ -314,13 +335,11 @@ class TesterAgent(BaseAgent):
                     task_state, "skipped", (), modified,
                     "No hay archivos modificados que validar.", instruction
                 )
-            discovered = tuple(
-                command
-                for provider in self.providers
-                for command in provider.get_commands(task_state, modified)
-            )
-            candidates = (*discovered, *self._profile_commands(discovered, task_state))
-            selected = self.select_commands(candidates, modified)
+            targets = authorization.targets if authorization and authorization.targets else modified
+            selected = self.prepare_commands(task_state, targets)
+            if commands is not None and selected != commands:
+                return self._finish(task_state, "blocked", (), modified,
+                                    "La selección de comandos cambió tras el preflight.", instruction)
             if not selected:
                 return self._finish(
                     task_state, "unavailable", (), modified,
@@ -328,10 +347,17 @@ class TesterAgent(BaseAgent):
                     instruction,
                 )
 
-            executions = tuple(
-                self._execute(command, task_state, index)
-                for index, command in enumerate(selected, 1)
-            )
+            if authorization is not None:
+                try:
+                    authorization.begin_validation(task_state, selected, self.root)
+                except OSError as error:
+                    return self._finish(task_state, "blocked", (), modified, str(error), instruction)
+            executions = []
+            for index, command in enumerate(selected, 1):
+                execution = self._execute(command, task_state, index, selected, authorization)
+                executions.append(execution)
+                if execution[0].status == "blocked":
+                    break
             records = tuple(record for record, _ in executions)
             progress = tuple(
                 assessment
@@ -344,6 +370,38 @@ class TesterAgent(BaseAgent):
                 task_state, status, records, modified, summary, instruction,
                 progress_assessments=progress,
             )
+
+    def prepare_commands(
+        self, state: TaskState, files: Sequence[str],
+    ) -> tuple[ValidationCommand, ...]:
+        """Usa los mismos proveedores antes del preflight y al validar."""
+        discovered = tuple(
+            item for provider in self.providers for item in provider.get_commands(state, files)
+        )
+        return self.select_commands((*discovered, *self._profile_commands(discovered, state)), files)
+
+    def command_guard(self) -> PolicyPreflight:
+        if self.policy_context.workspace != self.root:
+            raise PermissionError("Workspace de Tester inconsistente.")
+        if isinstance(self.executor, SubprocessValidationExecutor) and self.executor.root != self.root:
+            raise PermissionError("Workspace del ejecutor inconsistente.")
+        guard = PolicyPreflight(self.policy_engine, self.policy_context)
+        if self.profile.additional_policies and self.policy_context.profile != self.profile:
+            profile_guard = PolicyPreflight(
+                self.policy_engine, replace(self.policy_context, profile=self.profile)
+            )
+            guard = guard.restrict(run_command=(profile_guard,))
+        return guard
+
+    def verify_selection(
+        self, state: TaskState, files: Sequence[str], commands: tuple[ValidationCommand, ...]
+    ) -> None:
+        if self.prepare_commands(state, files) != commands:
+            raise PermissionError("La selección de comandos cambió tras el preflight.")
+        for command in commands:
+            allowed, reason = self.safety_policy.validate(command.command)
+            if not allowed:
+                raise PermissionError(reason)
 
     def _profile_commands(
         self, discovered: Sequence[ValidationCommand], state: TaskState
@@ -399,41 +457,41 @@ class TesterAgent(BaseAgent):
         return tuple(ordered[: self.limits.max_commands])
 
     def _execute(
-        self, command: ValidationCommand, state: TaskState, index: int
+        self, command: ValidationCommand, state: TaskState, index: int,
+        selected: tuple[ValidationCommand, ...], authorization: ExecutionAuthorization | None,
     ) -> tuple[ValidationRecord, tuple[ProgressAssessment, ...]]:
-        decision = self.policy_engine.evaluate(
-            "run_command", {"command": command.command}, self.policy_context,
-            modifies_system=False,
-        )
-        if decision.outcome != "allow":
-            record = ValidationRecord(
-                command.command, command.origin, command.evidence, command.check_type,
-                None, 0.0, decision.reason, "blocked", 0
-            )
-            state.add_observation(
-                f"Política aplicada a comando {command.command}: "
-                f"{decision.outcome}; {decision.reason}"
-            )
-            self._record_state(state, record, index)
-            self._record_policy_decision(command, decision, record)
-            return record, ()
-        allowed, reason = self.safety_policy.validate(command.command)
-        if not allowed:
-            record = ValidationRecord(
-                command.command, command.origin, command.evidence, command.check_type,
-                None, 0.0, reason, "blocked", 0
-            )
-            self._record_state(state, record, index)
-            self._record_policy_decision(command, decision, record)
-            return record, ()
-
         outcome: CommandOutcome | None = None
-        attempts = 0
         progress: list[ProgressAssessment] = []
         for attempts in range(1, self.limits.max_retries + 2):
+            guard = self.command_guard()
+            decision = guard.decide("run_command", {"command": command.command})
+            try:
+                if decision.outcome == "deny":
+                    raise PermissionError(decision.reason)
+                allowed, reason = self.safety_policy.validate(command.command)
+                if not allowed:
+                    raise PermissionError(reason)
+                if authorization is None or selected[index - 1] != command:
+                    raise PermissionError("Falta autorización para validar.")
+                if attempts > 1 or index > 1:
+                    self.verify_selection(state, authorization.targets or state.files_modified, selected)
+                authorization.check_commands(state, selected, self.root)
+                if decision.outcome == "require_approval":
+                    authorization.check_guard("run_command", guard)
+            except OSError as error:
+                record = ValidationRecord(
+                    command.command, command.origin, command.evidence, command.check_type,
+                    None, 0.0, str(error), "blocked", attempts - 1,
+                )
+                state.add_observation(f"Política aplicada a comando {command.command}: {error}")
+                state.record_tool_call(record.to_tool_call(index))
+                self._record_policy_decision(command, decision, record)
+                return record, tuple(progress)
             outcome = self.executor.execute(
                 command.command, timeout_seconds=self.limits.timeout_seconds
             )
+            if attempts == 1:
+                state.record_command(command.command)
             progress.append(
                 self.progress_monitor.record_tool_call(
                     self.name,
@@ -462,12 +520,11 @@ class TesterAgent(BaseAgent):
             command.command, command.origin, command.evidence, command.check_type,
             outcome.exit_code, outcome.duration_ms, output, status, attempts
         )
-        state.record_command(command.command)
         if command.origin == "project_profile":
             state.add_observation(
                 f"Comando sugerido ejecutado: {command.command}; origen: project_profile."
             )
-        self._record_state(state, record, index)
+        state.record_tool_call(record.to_tool_call(index))
         self._record_policy_decision(command, decision, record)
         return record, tuple(progress)
 
@@ -524,25 +581,6 @@ class TesterAgent(BaseAgent):
                 },
                 latency_ms=record.duration_ms,
             ),
-        )
-
-    def _record_state(self, state: TaskState, record: ValidationRecord, index: int) -> None:
-        state.record_tool_call(
-            ToolExecutionRecord(
-                f"tester-{index}",
-                "validation_command",
-                {"command": record.command, "origin": record.origin},
-                record.status == "passed",
-                {
-                    "exit_code": record.exit_code,
-                    "duration_ms": record.duration_ms,
-                    "output": record.output,
-                    "status": record.status,
-                    "attempts": record.attempts,
-                    "evidence": record.evidence,
-                },
-                None if record.status == "passed" else record.output,
-            )
         )
 
     def _truncate(self, output: str) -> str:

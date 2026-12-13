@@ -1,6 +1,38 @@
-# Reflexión final — TP Final: Coding Agent Avanzado
+# Reflexión final del TP2
 
-## Qué funcionó bien
+## Qué funcionó
+
+Separar el análisis del cambio nos permitió estudiar PrintScript sin ejecutar Gradle y comprobar el ciclo de modificación en una calculadora descartable. En esta última pudimos contrastar tres resultados independientes. El diff mostraba una sola sustitución, pytest verificaba el comportamiento y Reviewer comprobaba el alcance y las autorizaciones.
+
+## Qué falló y qué aprendimos
+
+En PrintScript, Langfuse mostraba fragmentos recuperados mientras la bibliografía se llenaba con las primeras 16 fuentes del repositorio. La búsqueda había funcionado, pero el lector no podía comprobar qué aportaba. Ahora se puede seguir cada cita desde el extracto hasta el documento y el chunk. En la [corrida final](validacion-final.md) se citaron dos de los seis fragmentos aceptados.
+
+En la calculadora, una discrepancia entre el código y el contrato llegó a bloquear la corrección del propio defecto. Aprendimos a separar comportamiento observado, requisito y criterio de prueba. También vimos que Reviewer podía pedir constancias de una autorización ya concedida. Recuperar esos registros evita pedirle a Implementer otro cambio cuando el archivo ya está corregido.
+
+## Cuándo detenerse
+
+La [consulta de concurrencia](tarea-2-bug-encontrado-y-arreglado.md) mostró el límite de una conclusión basada en documentación incompleta. En tareas de cambio, si falta evidencia de impacto se puede pedir una exploración dirigida. Si el faltante persiste, corresponde detenerse. Al rechazar el comando de validación comprobamos que el lote completo quedaba sin ejecutar.
+
+La repetición de un mismo error se reprodujo en [una prueba controlada](../tests/integration/test_failed_command_scenario.py). Tras dos intentos, el monitor recomendó otra estrategia y el límite cerró la tarea. No observamos ese bucle en las dos correcciones reales exitosas.
+
+## Qué aportó la última revisión
+
+Al probar una lectura directa y una búsqueda sobre un archivo ficticio vimos que ambas podían mostrar contenido rechazado por el motor de políticas. Comprobar permisos al iniciar la sesión dejaba pendiente verificar qué archivo se iba a leer. Ahora se valida cada llamada y también se filtran los candidatos de la búsqueda. La misma distinción permitió detectar una petición web sin la aprobación exigida por el perfil. Las [regresiones](../tests/test_explorer_policy.py) comprueban que el ejecutor rechazado no se invoca.
+
+La traza de 39,05 s incluye 15,22 s de revisión del plan. Para evaluar rendimiento conviene separar el tiempo de decisión humana del trabajo del agente.
+
+## Qué mejoraríamos
+
+Priorizaríamos medir la pertinencia de las citas con preguntas y fuentes esperadas. El índice local facilita la reproducción, aunque la similitud léxica puede dejar afuera explicaciones equivalentes. También compararíamos lecturas, tokens y latencia entre dos análisis idénticos con memoria fría y persistida. Recuperar cinco entradas demuestra persistencia, pero no permite cuantificar por sí solo el ahorro.
+
+---
+
+## Anexo histórico de julio de 2026
+
+Las notas siguientes conservan el diagnóstico y las propuestas de aquella versión. La CLI actual ya coordina a los cinco subagentes en la calculadora. El análisis de PrintScript sigue limitado a lectura de código por diseño.
+
+### Qué funcionó bien
 
 - **La arquitectura multiagente completa funciona de punta a punta, sin frameworks de
   orquestación**: `MainAgent` coordinando Explorer y Researcher reales, contra un repositorio
@@ -23,7 +55,7 @@
   workspace, de archivos sensibles y de comandos destructivos verificado con el pipeline
   corriendo contra un repositorio real de 194 archivos.
 
-## Qué falló (y qué aprendimos de cada falla)
+### Qué falló (y qué aprendimos de cada falla)
 
 1. **Bug real: el prompt no restringía los valores permitidos de `origin` en las fuentes.**
    El LLM devolvía un valor fuera del enum esperado (`repository`/`project_memory`/`rag`/`web`/
@@ -56,7 +88,7 @@
    tres — unificado con un context manager compartido); funciones de normalización duplicadas
    en tres archivos distintos (unificadas en `core/validation.py`).
 
-## Cuándo se detectó falta de evidencia
+### Cuándo se detectó falta de evidencia
 
 - La corrida sobre "concurrencia en PrintScript" (arriba) es el caso concreto: el `Researcher`
   evaluó la evidencia disponible como insuficiente para afirmar la existencia de mecanismos de
@@ -70,7 +102,7 @@
   (`tests/integration/test_failed_command_scenario.py`), pero no con evidencia de una corrida
   real end-to-end.
 
-## Qué mejoraríamos con más tiempo
+### Qué mejoraríamos con más tiempo
 
 - Conectar Implementer/Tester/Reviewer al caso de uso de PrintScript, verificando primero el
   comando real de build/test de Gradle, para poder demostrar también un cambio de código real

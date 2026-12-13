@@ -3,9 +3,33 @@
 from __future__ import annotations
 
 import re
+from pathlib import PureWindowsPath
 from collections.abc import Iterable, Sequence
 
+from core.research_ports import EvidenceFragment
 from core.task_state import SourceReference, SubagentResult, TaskState
+
+
+def citation_excerpt(fragment: EvidenceFragment) -> str:
+    """Busca respaldo en el texto, sin usar el título del documento como prueba."""
+    metadata = fragment.metadata or {}
+    text = " ".join(fragment.content.split())
+    if (text == metadata.get("title") or (" | " in text and text.endswith(" Documentation"))
+            or text.casefold().startswith("learn more about ")):
+        return ""
+    query = str(metadata.get("query", "")).casefold()
+    terms = set(re.findall(r"\w{4,}", query)) - {
+        "kotlin", "language", "project", "documentation", "printscript",
+    }
+    sentences = re.split(r"(?<=[.!?])\s+", text)
+
+    def matches(sentence: str) -> int:
+        return len(terms.intersection(re.findall(r"\w+", sentence.casefold())))
+
+    excerpt = max(sentences, key=matches)
+    if query and not matches(excerpt):
+        return ""
+    return excerpt.removeprefix("- ")
 
 
 class DeterministicAnalysisSummary:
@@ -46,7 +70,35 @@ class DeterministicAnalysisSummary:
         entry_points = self._entry_points(state.repository_findings, paths)
         commands = self._commands(state)
         runner_flow = self._runner_flow(findings)
-        sources = self._sources(state.sources)
+        citations = self._citations(state)
+        sources = self._sources([source for source in state.sources if source.origin != "rag"])
+        sources = sources[:self.MAX_SOURCES - len(citations)]
+        contributions = []
+        references = []
+        for number, fragment in enumerate(citations, 1):
+            metadata = fragment.metadata or {}
+            label = f"[R{number}]"
+            section = metadata.get("section")
+            document = metadata.get("source_name")
+            location = str(metadata.get("path_or_url") or "")
+            if PureWindowsPath(location).root:
+                location = PureWindowsPath(location).name
+            detail = " — ".join(str(item) for item in (
+                document, section, location
+            ) if item and item != fragment.reference)
+            references.append(f"[rag] `{fragment.reference}` {label} {detail}")
+            role = ("Especificación" if "language-spec" in (metadata.get("tags") or ())
+                    else "Contexto técnico")
+            contributions.append(
+                f"{label} {role} ({self._clip(str(section or document or 'Documento'), 80)}) "
+                f"— «{self._clip(citation_excerpt(fragment), 220)}»"
+            )
+        context = ""
+        if contributions:
+            context = ("\n\nRespaldo documental (RAG). Los ejemplos externos no acreditan "
+                       "su implementación en el repositorio.\n" + self._bullets(contributions))
+        elif any(source.origin == "rag" for source in state.sources):
+            context = "\n\nSin fragmentos RAG pertinentes verificables para citar."
         research_summary = self._research_summary(researcher)
         uncertainties = self._unique(
             (*state.warnings, *(error.message for error in state.errors),
@@ -77,7 +129,7 @@ class DeterministicAnalysisSummary:
             "# Informe técnico del repositorio",
             "## 1. Objetivo general\n"
             + self._objective(modules, paths, research_summary, explorer, researcher),
-            "## 2. Arquitectura general\n" + self._architecture(modules, research_summary),
+            "## 2. Arquitectura general\n" + self._architecture(modules, research_summary) + context,
             "## 3. Módulos y responsabilidades\n" + ("\n".join(responsibilities) or "No confirmados."),
             "## 4. Dependencias internas\n" + self._bullets(
                 f"{module} → {', '.join(dependencies)}" for module, dependencies in internal
@@ -98,12 +150,34 @@ class DeterministicAnalysisSummary:
             "## 11. Hechos confirmados\n" + self._bullets(confirmed),
             "## 12. Inferencias\n" + self._bullets(inferences),
             "## 13. Información no confirmada\n" + self._bullets(uncertainties),
-            "## 14. Fuentes principales\n" + self._bullets(
-                f"[{source.origin}] `{source.reference}`" for source in sources
-            ),
+            "## 14. Fuentes principales\n" + self._bullets([
+                *references, *(f"[{source.origin}] `{source.reference}`" for source in sources),
+            ]),
         ]
-        report = "\n\n".join(sections)
-        return self._clip(report, self.MAX_OUTPUT_CHARS)
+        # Reservar las referencias y sus aportes incluso con inventarios extensos.
+        excess = len("\n\n".join(sections)) - self.MAX_OUTPUT_CHARS
+        candidates = (i for i in range(len(sections) - 1) if i != 1)
+        for index in sorted(candidates, key=lambda i: len(sections[i]), reverse=True):
+            if excess <= 0:
+                break
+            old = sections[index]
+            sections[index] = self._clip(old, max(160, len(old) - excess))
+            excess -= len(old) - len(sections[index])
+        return "\n\n".join(sections)
+
+    @staticmethod
+    def _citations(state: TaskState) -> tuple[EvidenceFragment, ...]:
+        """Una cita por documento, sólo entre fragmentos consolidados por Researcher."""
+        known = {source.reference for source in state.sources if source.origin == "rag"}
+        documents = {}
+        for fragment in state.research_fragments:
+            if (fragment.origin != "rag" or fragment.reference not in known
+                    or not citation_excerpt(fragment)):
+                continue
+            meta = fragment.metadata or {}
+            key = meta.get("document_id") or meta.get("source_name") or fragment.reference
+            documents.setdefault(key, fragment)
+        return tuple(documents.values())[:3]
 
     @staticmethod
     def _result(state: TaskState, name: str) -> SubagentResult | None:
@@ -128,6 +202,9 @@ class DeterministicAnalysisSummary:
         for line in text.splitlines():
             clean = line.strip()
             if not clean or re.match(r"^#{1,6}\s", clean):
+                continue
+            if clean.startswith(("Fragmentos RAG aceptados por Researcher:", "Fuentes consultadas:",
+                                 "Evidencia descartada o insuficiente:")):
                 continue
             if clean not in lines:
                 lines.append(clean)
@@ -314,11 +391,12 @@ class DeterministicAnalysisSummary:
         return tuple(selected)
 
     def _architecture(self, modules: Sequence[str], research: str) -> str:
-        base = (
-            "Repositorio modular" + (f" con {len(modules)} subproyectos confirmados: {', '.join(modules)}." if modules else ".")
+        base = self._clip(
+            "Repositorio modular" + (f" con {len(modules)} subproyectos confirmados: {', '.join(modules)}." if modules else "."),
+            800,
         )
         corroboration = next(
-            (line for line in research.splitlines() if "CONFIRM" in line.upper()), ""
+            (line for line in research.splitlines() if line.upper().startswith(("HECHO CONFIRMADO", "CONFIRMACIÓN PARCIAL"))), ""
         )
         return base + (("\n\n" + self._clip(corroboration, self.MAX_ITEM_CHARS)) if corroboration else "")
 
